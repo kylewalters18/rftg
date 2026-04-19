@@ -10964,6 +10964,9 @@ static void read_prefs(void)
 	/* Create keyfile structure */
 	pref_file = g_key_file_new();
 
+	/* Always initialize server list store so save_prefs can iterate it */
+	opt.servers = gtk_list_store_new(1, G_TYPE_STRING);
+
 	/* Read config file */
 	if (!g_key_file_load_from_file(pref_file, path,
 	                               G_KEY_FILE_KEEP_COMMENTS, NULL))
@@ -11054,7 +11057,6 @@ static void read_prefs(void)
 	                                        "server_name", NULL);
 	opt.server_port = g_key_file_get_integer(pref_file, "multiplayer",
 	                                         "server_port", NULL);
-	opt.servers = gtk_list_store_new(1, G_TYPE_STRING);
 
 	/* Check for servers key present */
 	if (g_key_file_has_key(pref_file, "multiplayer", "servers", NULL))
