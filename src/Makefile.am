@@ -18,8 +18,8 @@ dist_pkgdata_DATA = cards.txt campaign.txt images.data
 
 AM_CFLAGS = -Wall
 
-rftg_CFLAGS = -Wall @GTK_CFLAGS@ @GTK_MAC_CFLAGS@ -DRFTGDIR=\"$(pkgdatadir)\"
-rftg_LDADD = @GTK_LIBS@ @GTK_MAC_LIBS@
+rftg_CFLAGS = -Wall @GTK_CFLAGS@ -DRFTGDIR=\"$(pkgdatadir)\"
+rftg_LDADD = @GTK_LIBS@
 
 rftgserver_CFLAGS = -Wall -DRFTGDIR=\"$(pkgdatadir)\" -DBINDIR=\"$(bindir)\"
 rftgserver_LDADD = -lmysqlclient -lpthread

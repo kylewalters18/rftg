@@ -30,7 +30,6 @@
 /* Apple OS X specific-code */
 #ifdef __APPLE__
 #include "CoreFoundation/CoreFoundation.h"
-#include "gtk-mac-menu.h"
 #endif
 
 #define TITLE "Race for the Galaxy " RELEASE
@@ -15470,7 +15469,7 @@ int main(int argc, char *argv[])
 	/* Switch to main game view */
 	switch_view(0, 0);
 
-#ifdef __APPLE__
+#if 0
 	/* Setup OS X style menus */
 	GtkMacMenuGroup *group = gtk_mac_menu_add_app_menu_group();
 	gtk_mac_menu_add_app_menu_item(group,

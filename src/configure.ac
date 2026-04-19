@@ -28,16 +28,6 @@ AC_CHECK_HEADERS([stdio.h])
 
 AM_PATH_GTK_2_0(2.16.0)
 
-### Check to see if GDK uses the quartz backend and if we can use MacOSX
-### integration
-_gdk_tgt=`$PKG_CONFIG --variable=target gdk-2.0`
-AM_CONDITIONAL([GDK_TARGET_QUARTZ], [test x$_gdk_tgt = xquartz])
-if test "x$_gdk_tgt" = xquartz; then
-	PKG_CHECK_MODULES(GTK_MAC, gtk-mac-integration)
-	AC_SUBST(GTK_MAC_LIBS)
-	AC_SUBST(GTK_MAC_CFLAGS)
-fi
-
 AC_ARG_ENABLE([server], [AS_HELP_STRING([--enable-server],
 		[enable multiplayer server])], [], [enable_server=no])
 
