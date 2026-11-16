@@ -48,6 +48,27 @@ unsafe fn simulation(g: *mut ffi::game) -> Box<ffi::game> {
     sim
 }
 
+/// The fewest cards from the offered hand cards that pay for the card being
+/// placed without using any tableau powers, found by trying each count on a
+/// scratch copy of the game.
+pub(crate) unsafe fn min_hand_cards(g: *mut ffi::game, who: c_int, req: &ChoiceRequest) -> Option<usize> {
+    (0..=req.list.len()).find(|&count| {
+        let mut list: Vec<c_int> = req.list[..count].to_vec();
+        let mut sim = simulation(g);
+        ffi::payment_callback(
+            &mut *sim,
+            who,
+            req.args[0],
+            list.as_mut_ptr(),
+            count as c_int,
+            std::ptr::null_mut(),
+            0,
+            req.args[1],
+            req.args[2],
+        ) != 0
+    })
+}
+
 pub(crate) unsafe fn check(
     g: *mut ffi::game,
     who: c_int,

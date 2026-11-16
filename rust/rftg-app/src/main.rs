@@ -1,8 +1,9 @@
 //! Race for the Galaxy desktop app.
 //!
-//! This stage is a read-only viewer: it shows the game as the engine plays
-//! it and can let the AI answer the human seat's decisions (Step / Auto-play).
-//! Making the decisions in the UI comes next.
+//! Shows the game as the engine plays it and lets the player make their
+//! decisions by clicking cards and options.  Decisions the UI cannot make
+//! yet (mostly expansion-only ones) can be handed to the AI, as can the
+//! whole seat (Auto-play).
 
 mod images;
 mod model;
@@ -26,7 +27,7 @@ use rftg_engine::{
 
 use images::ImageBundle;
 use model::{Status, Table};
-use view::Board;
+use view::{Board, Controls};
 
 const CSS: &str = include_str!("../assets/style.css");
 
@@ -158,9 +159,23 @@ fn App() -> Element {
         spawn(async move { new_game() });
     });
 
+    let controls = Controls {
+        card: use_callback(move |index| table.write().toggle_card(index)),
+        option: use_callback(move |option| table.write().toggle_option(option)),
+        confirm: use_callback(move |()| {
+            let answer = table.peek().answer();
+            if let Ok(answer) = answer {
+                if let Some(game) = session.peek().as_ref() {
+                    game.reply(Reply::Answer(answer));
+                }
+                table.write().answered();
+            }
+        }),
+        ai: use_callback(move |()| step(table, session)),
+    };
+
     let t = table.read();
     let max_players = EXPANSIONS[expansion() as usize].max_players;
-    let can_step = t.pending.is_some();
     let playing = t.status == Status::Playing;
 
     rsx! {
@@ -179,13 +194,6 @@ fn App() -> Element {
                 }
 
                 div { class: "controls",
-                    button {
-                        class: "btn primary",
-                        disabled: !can_step,
-                        title: "Let the AI answer your pending decision",
-                        onclick: move |_| step(table, session),
-                        "Step"
-                    }
                     label { class: "toggle", title: "Let the AI answer all of your decisions",
                         input {
                             r#type: "checkbox",
@@ -252,7 +260,7 @@ fn App() -> Element {
                 }
             }
 
-            Board { table }
+            Board { table, controls }
         }
     }
 }

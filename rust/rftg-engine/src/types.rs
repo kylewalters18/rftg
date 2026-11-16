@@ -153,6 +153,12 @@ pub struct ChoiceRequest {
     pub list: Vec<i32>,
     pub special: Vec<i32>,
     pub args: [i32; 3],
+    /// For `Consume` and `Produce`: a description of each offered power,
+    /// parallel to `list`/`special`.  Empty for other kinds.
+    pub labels: Vec<String>,
+    /// For `Payment`: the fewest cards from `list` that pay for the card
+    /// when no tableau powers are used (`None` if cards alone cannot pay).
+    pub min_hand_cards: Option<usize>,
     /// Game state at the moment of the choice, from the human's point of view.
     pub state: Snapshot,
 }

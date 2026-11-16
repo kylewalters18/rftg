@@ -20,6 +20,7 @@
 //! C code.  Frontends only see the owned data in [`Event`].
 
 mod ffi;
+mod powers;
 mod snapshot;
 mod types;
 mod validate;
@@ -396,6 +397,40 @@ fn referenced_cards(kind: ChoiceKind, list: &[i32], special: &[i32], args: [i32;
     out
 }
 
+/// Describe each power offered by a `Consume` or `Produce` choice.
+unsafe fn power_labels(g: &ffi::game, req: &ChoiceRequest) -> Vec<String> {
+    let consume = req.kind == ChoiceKind::Consume;
+    req.list
+        .iter()
+        .zip(&req.special)
+        .map(|(&card, &index)| {
+            let design = usize::try_from(card)
+                .ok()
+                .filter(|&c| c < g.deck_size as usize)
+                .and_then(|c| g.deck[c].d_ptr.as_ref());
+            let Some(design) = design else {
+                // The phase bonus is offered as a power on "card -1".
+                return if consume {
+                    let (code, value, times) = powers::CONSUME_BONUS;
+                    format!("Bonus: {}", powers::describe_consume(code, value, times))
+                } else {
+                    format!("Bonus: {}", powers::describe_produce(powers::PRODUCE_BONUS, ""))
+                };
+            };
+            let name = snapshot::c_string(design.name);
+            let Some(power) = usize::try_from(index).ok().and_then(|i| design.powers.get(i)) else {
+                return name;
+            };
+            let text = if consume {
+                powers::describe_consume(power.code, power.value as i32, power.times as i32)
+            } else {
+                powers::describe_produce(power.code, &name)
+            };
+            format!("{name}: {text}")
+        })
+        .collect()
+}
+
 unsafe fn copy_in(ptr: *const c_int, len: *const c_int) -> Vec<i32> {
     if ptr.is_null() || len.is_null() || *len <= 0 {
         Vec::new()
@@ -504,13 +539,20 @@ unsafe extern "C" fn human_make_choice(
     let req_special = copy_in(special, ns);
     let referenced = referenced_cards(kind, &req_list, &req_special, args);
 
-    let request = ChoiceRequest {
+    let mut request = ChoiceRequest {
         kind,
         list: req_list,
         special: req_special,
         args,
+        labels: Vec::new(),
+        min_hand_cards: None,
         state: snapshot::take(&*g, who as usize, &referenced),
     };
+    match kind {
+        ChoiceKind::Consume | ChoiceKind::Produce => request.labels = power_labels(&*g, &request),
+        ChoiceKind::Payment => request.min_hand_cards = validate::min_hand_cards(g, who, &request),
+        _ => {}
+    }
 
     let abort = |g: *mut ffi::game| {
         with_ctx(|ctx| ctx.aborted = true);

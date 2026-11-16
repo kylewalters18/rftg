@@ -363,6 +363,10 @@ fn build_answer(req: &ChoiceRequest) -> Result<Answer, Reply> {
 
         ChoiceKind::Payment => {
             println!("Paying for {}", card_label(state, req.args[0]));
+            match req.min_hand_cards {
+                Some(n) => println!("(costs {n} card(s) from hand before using any powers)"),
+                None => println!("(cards from hand alone cannot pay for this)"),
+            }
             let mut options = cards(&req.list);
             options.extend(
                 req.special
@@ -389,12 +393,7 @@ fn build_answer(req: &ChoiceRequest) -> Result<Answer, Reply> {
         }
 
         ChoiceKind::Consume | ChoiceKind::Produce => {
-            let options: Vec<String> = req
-                .list
-                .iter()
-                .zip(&req.special)
-                .map(|(&c, &o)| power_label(state, c, o))
-                .collect();
+            let options = req.labels.clone();
             let optional = req.kind == ChoiceKind::Consume && req.args[0] != 0;
             let question = if req.kind == ChoiceKind::Consume {
                 "Choose a consume power to use"

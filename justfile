@@ -11,7 +11,7 @@ run:
 cli *args:
     cargo run --release --manifest-path rust/Cargo.toml -p rftg-cli -- {{args}}
 
-# Launch the new desktop app (currently a read-only viewer)
+# Launch the new desktop app
 app:
     cargo run --release --manifest-path rust/Cargo.toml -p rftg-app
 

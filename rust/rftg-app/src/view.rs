@@ -2,10 +2,13 @@
 //! talks to the engine lives in `main.rs`.
 
 use dioxus::prelude::*;
-use rftg_engine::{action_name, CardType, CardView, PlayerView, GOOD_NAMES};
+use rftg_engine::{action_name, CardType, CardView, ChoiceKind, PlayerView, GOOD_NAMES};
 
 use crate::images;
-use crate::model::{describe_choice, LogLine, Status, Table};
+use crate::model::{
+    confirm_label, describe_choice, hint, is_interactive, options, selectable_cards, LogLine,
+    Status, Table,
+};
 
 /// Lines of log kept in the DOM.
 const VISIBLE_LOG_LINES: usize = 400;
@@ -16,6 +19,27 @@ const MAX_HAND_BACKS: i32 = 12;
 /// The card under the mouse, shown enlarged in the side panel.
 #[derive(Clone, Copy)]
 struct Hovered(Signal<Option<CardView>>);
+
+/// What the board asks its owner to do in response to clicks.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Controls {
+    /// A selectable card was clicked (deck index).
+    pub card: Callback<i32>,
+    /// One of the listed options was clicked.
+    pub option: Callback<usize>,
+    /// Submit the current picks.
+    pub confirm: Callback<()>,
+    /// Let the AI make the pending decision.
+    pub ai: Callback<()>,
+}
+
+/// How a card takes part in the pending decision.
+#[derive(Clone, Copy, PartialEq, Default)]
+struct Marks {
+    eligible: bool,
+    selectable: bool,
+    selected: bool,
+}
 
 fn card_summary(card: &CardView) -> String {
     let kind = match card.card_type {
@@ -38,12 +62,20 @@ fn card_summary(card: &CardView) -> String {
 /// The whole table: every player's tableau, the human's hand, and the side
 /// panel with the card preview, the pending decision and the game log.
 #[component]
-pub fn Board(table: ReadSignal<Table>) -> Element {
+pub fn Board(table: ReadSignal<Table>, controls: Controls) -> Element {
     let hovered = use_signal(|| None::<CardView>);
     use_context_provider(|| Hovered(hovered));
+    use_context_provider(|| controls);
 
     let t = table.read();
     let eligible = t.eligible();
+    let selectable = t.pending.as_ref().map(selectable_cards).unwrap_or_default();
+    let marks = |index: i32| Marks {
+        eligible: eligible.contains(&index),
+        selectable: selectable.contains(&index),
+        selected: t.draft.cards.contains(&index),
+    };
+    let choosing_start = t.pending.as_ref().is_some_and(|r| r.kind == ChoiceKind::Start);
 
     let seats = t.state.as_ref().map(|state| {
         // Opponents in turn order after the human, then the human last so
@@ -58,14 +90,14 @@ pub fn Board(table: ReadSignal<Table>) -> Element {
                     player: state.players[seat].clone(),
                     is_you: false,
                     show_prestige,
-                    eligible: eligible.clone(),
+                    marks: state.players[seat].tableau.iter().map(|c| marks(c.index)).collect::<Vec<_>>(),
                 }
             }
             PlayerPanel {
                 player: state.players[state.human].clone(),
                 is_you: true,
                 show_prestige,
-                eligible: eligible.clone(),
+                marks: state.players[state.human].tableau.iter().map(|c| marks(c.index)).collect::<Vec<_>>(),
             }
             section { class: "hand",
                 h2 { class: "hand-title",
@@ -77,7 +109,7 @@ pub fn Board(table: ReadSignal<Table>) -> Element {
                         Card {
                             key: "{card.index}",
                             card: card.clone(),
-                            eligible: eligible.contains(&card.index),
+                            marks: marks(card.index),
                         }
                     }
                     if state.hand.is_empty() {
@@ -87,13 +119,15 @@ pub fn Board(table: ReadSignal<Table>) -> Element {
             }
             if !state.extra.is_empty() {
                 section { class: "hand",
-                    h2 { class: "hand-title", "Also on offer" }
+                    h2 { class: "hand-title",
+                        if choosing_start { "Start worlds" } else { "Also on offer" }
+                    }
                     div { class: "cards hand-cards",
                         for card in state.extra.iter() {
                             Card {
                                 key: "{card.index}",
                                 card: card.clone(),
-                                eligible: eligible.contains(&card.index),
+                                marks: marks(card.index),
                             }
                         }
                     }
@@ -125,7 +159,8 @@ fn PlayerPanel(
     player: PlayerView,
     is_you: bool,
     show_prestige: bool,
-    eligible: Vec<i32>,
+    /// Decision marks for each tableau card, in tableau order.
+    marks: Vec<Marks>,
 ) -> Element {
     let backs = player.hand_size.clamp(0, MAX_HAND_BACKS);
     let back_url = images::url("cardback");
@@ -173,11 +208,11 @@ fn PlayerPanel(
                 }
             }
             div { class: "cards tableau",
-                for card in player.tableau.iter() {
+                for (i, card) in player.tableau.iter().enumerate() {
                     Card {
                         key: "{card.index}",
                         card: card.clone(),
-                        eligible: eligible.contains(&card.index),
+                        marks: marks.get(i).copied().unwrap_or_default(),
                     }
                 }
                 if player.tableau.is_empty() {
@@ -189,19 +224,45 @@ fn PlayerPanel(
 }
 
 #[component]
-fn Card(card: CardView, eligible: bool) -> Element {
+fn Card(card: CardView, marks: Marks) -> Element {
     let mut hovered = use_context::<Hovered>().0;
+    let controls = use_context::<Controls>();
     let url = images::card_url(card.design);
     let summary = card_summary(&card);
     let goods = card.num_goods.clamp(0, 6);
     let good_class = format!("good g{}", card.good_type);
     let entered = card.clone();
+    let index = card.index;
+
+    let mut class = String::from("card");
+    for (on, name) in [
+        (marks.eligible, " eligible"),
+        (marks.selectable, " selectable"),
+        (marks.selected, " selected"),
+    ] {
+        if on {
+            class.push_str(name);
+        }
+    }
 
     rsx! {
         div {
-            class: if eligible { "card eligible" } else { "card" },
+            class: "{class}",
             title: "{summary}",
+            role: if marks.selectable { "button" },
+            tabindex: if marks.selectable { "0" },
+            "aria-pressed": if marks.selectable { "{marks.selected}" },
             onmouseenter: move |_| hovered.set(Some(entered.clone())),
+            onclick: move |_| {
+                if marks.selectable {
+                    controls.card.call(index);
+                }
+            },
+            onkeydown: move |e| {
+                if marks.selectable && matches!(e.key(), Key::Enter) {
+                    controls.card.call(index);
+                }
+            },
             // Shown only if the card art is missing.
             span { class: "card-name", "{card.name}" }
             img {
@@ -217,6 +278,9 @@ fn Card(card: CardView, eligible: bool) -> Element {
                         span { key: "{i}", class: "{good_class}" }
                     }
                 }
+            }
+            if marks.selected {
+                span { class: "check", "aria-hidden": "true", "✓" }
             }
         }
     }
@@ -247,6 +311,8 @@ fn Preview(card: Option<CardView>) -> Element {
 /// What the game is waiting for right now.
 #[component]
 fn Prompt(table: ReadSignal<Table>) -> Element {
+    let mut hovered = use_context::<Hovered>().0;
+    let controls = use_context::<Controls>();
     let t = table.read();
 
     let body = match (&t.status, &t.pending) {
@@ -254,11 +320,64 @@ fn Prompt(table: ReadSignal<Table>) -> Element {
             p { class: "prompt-title", "No game yet" }
             p { class: "muted", "Pick the options above and press New game." }
         },
+        (Status::Playing, Some(request)) if is_interactive(request) => {
+            let answer = t.answer();
+            let missing = answer.as_ref().err().cloned();
+            let state = &request.state;
+            rsx! {
+                p { class: "prompt-kicker", "Your decision" }
+                p { class: "prompt-title", {describe_choice(request)} }
+                if let Some(hint) = hint(request) {
+                    p { class: "muted", "{hint}" }
+                }
+                div { class: if request.kind == ChoiceKind::Lucky { "options row" } else { "options" },
+                    for (i, option) in options(request).into_iter().enumerate() {
+                        button {
+                            key: "{i}",
+                            class: if t.draft.options.contains(&i) { "option selected" } else { "option" },
+                            "aria-pressed": "{t.draft.options.contains(&i)}",
+                            onmouseenter: {
+                                let card = option.card.and_then(|c| state.card(c)).cloned();
+                                move |_| {
+                                    if let Some(card) = &card {
+                                        hovered.set(Some(card.clone()));
+                                    }
+                                }
+                            },
+                            onclick: move |_| controls.option.call(i),
+                            "{option.label}"
+                        }
+                    }
+                }
+                div { class: "prompt-actions",
+                    button {
+                        class: "btn primary",
+                        disabled: answer.is_err(),
+                        onclick: move |_| controls.confirm.call(()),
+                        {confirm_label(request, &t.draft)}
+                    }
+                    button {
+                        class: "btn",
+                        title: "Let the AI make this decision for you",
+                        onclick: move |_| controls.ai.call(()),
+                        "Let the AI decide"
+                    }
+                }
+                if let Some(missing) = missing {
+                    p { class: "muted need", "{missing}" }
+                }
+            }
+        }
         (Status::Playing, Some(request)) => rsx! {
             p { class: "prompt-kicker", "Your decision" }
             p { class: "prompt-title", {describe_choice(request)} }
-            p { class: "muted",
-                "This build only watches the game. Press Step to let the AI answer for you, or turn on Auto-play."
+            p { class: "muted", "This kind of decision cannot be made here yet." }
+            div { class: "prompt-actions",
+                button {
+                    class: "btn primary",
+                    onclick: move |_| controls.ai.call(()),
+                    "Let the AI decide"
+                }
             }
         },
         (Status::Playing, None) => rsx! {

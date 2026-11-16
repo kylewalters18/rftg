@@ -10,10 +10,11 @@ Groundwork for a new desktop UI. The rules engine and AI stay in C
   over a channel; the frontend answers with a `Reply`. See the crate docs in
   `rftg-engine/src/lib.rs`.
 - **`rftg-cli`** is a terminal frontend that exercises the bridge.
-- **`rftg-app`** is the Dioxus desktop app. For now it only watches: it
-  draws every tableau, your hand and the game log, highlights the cards a
-  pending decision is about, and lets the AI answer for you (Step or
-  Auto-play). Card art is served to the webview straight from
+- **`rftg-app`** is the Dioxus desktop app. It draws every tableau, your
+  hand and the game log, and you play by clicking: cards and options that a
+  decision is about are highlighted, and the prompt panel confirms your
+  picks. Any decision can be handed to the AI, as can the whole seat
+  (Auto-play). Card art is served to the webview straight from
   `../src/images.data` over an `rftg://` protocol.
 
 ```sh
@@ -37,6 +38,10 @@ line tools provide it). Data files (`cards.txt`, `network/`) are read from
   listed in `ChoiceKind::is_validated`. The rest (takeovers, prestige/search,
   and other expansion-only choices) are passed through unchecked, so a
   frontend should reply `AskAi` for those until they are implemented.
-- The app cannot make decisions yet, and it does not show goals, the
-  action cards, or readable descriptions of card powers.
+- In the app, the decisions of the base game can be made by clicking.
+  Expansion-only decisions (takeovers, prestige and search actions, and so
+  on) and one-at-a-time action choices in the advanced game still have to
+  be handed to the AI. A world holding several goods can only be picked
+  once when consuming.
+- The app does not show goals or the action cards yet.
 - No undo, save/load, or online play yet.
