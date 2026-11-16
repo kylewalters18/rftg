@@ -1,0 +1,9 @@
+[package]
+name = "rftg-cli"
+description = "Terminal frontend for the rftg engine bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rftg-engine = { path = "../rftg-engine" }

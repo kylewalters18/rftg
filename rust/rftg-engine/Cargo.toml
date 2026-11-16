@@ -1,0 +1,11 @@
+[package]
+name = "rftg-engine"
+description = "Race for the Galaxy C engine and AI, driven from Rust over a channel bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+links = "rftgcore"
+
+[build-dependencies]
+bindgen = "0.72"
+cc = "1"
