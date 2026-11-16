@@ -21,6 +21,7 @@
 
 mod ffi;
 mod powers;
+mod save;
 mod snapshot;
 mod types;
 mod validate;
@@ -34,10 +35,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
+pub use save::SavedGame;
 pub use types::*;
 
-/// Size, in ints, of each player's choice log.
-const LOG_CAPACITY: usize = 1 << 16;
+use save::LOG_CAPACITY;
 
 /// The AI copies the game struct on the stack as it searches, so the engine
 /// thread needs far more than Rust's 2 MB default.
@@ -134,6 +135,23 @@ impl GameHandle {
 /// Note that the engine changes the process's working directory to
 /// `data_dir`, because the C code looks up its data files relative to it.
 pub fn start_game(config: GameConfig, data_dir: PathBuf) -> Result<GameHandle, StartError> {
+    launch(config, Vec::new(), data_dir)
+}
+
+/// Continue a saved game: the engine replays the recorded decisions and
+/// then asks for the next one.  Used for loading, and for undo by resuming
+/// from the [`ChoiceRequest::save`] of an earlier decision.
+pub fn resume_game(saved: SavedGame, data_dir: PathBuf) -> Result<GameHandle, StartError> {
+    if saved.logs.len() != saved.num_players as usize {
+        return Err(StartError::InvalidConfig("saved game has the wrong number of logs".into()));
+    }
+    if saved.logs.iter().any(|log| log.len() > LOG_CAPACITY) {
+        return Err(StartError::InvalidConfig("saved game is too long".into()));
+    }
+    launch(saved.config(), saved.logs, data_dir)
+}
+
+fn launch(config: GameConfig, logs: Vec<Vec<i32>>, data_dir: PathBuf) -> Result<GameHandle, StartError> {
     if !(2..=ffi::MAX_PLAYER as u8).contains(&config.num_players) {
         return Err(StartError::InvalidConfig(format!(
             "{} players (must be 2 to {})",
@@ -170,9 +188,10 @@ pub fn start_game(config: GameConfig, data_dir: PathBuf) -> Result<GameHandle, S
                     replies: reply_rx,
                     human: 0,
                     aborted: false,
+                    base: None,
                 });
             });
-            unsafe { run_game(&config, &data_dir) };
+            unsafe { run_game(&config, logs, &data_dir) };
             // Dropping the context closes the event channel.
             CTX.with(|ctx| *ctx.borrow_mut() = None);
         });
@@ -205,6 +224,8 @@ struct Ctx {
     replies: Receiver<Reply>,
     human: c_int,
     aborted: bool,
+    /// The running game's options and seed, with empty logs.
+    base: Option<SavedGame>,
 }
 
 thread_local! {
@@ -227,7 +248,7 @@ fn aborted() -> bool {
     with_ctx(|ctx| ctx.aborted).unwrap_or(true)
 }
 
-unsafe fn run_game(config: &GameConfig, data_dir: &PathBuf) {
+unsafe fn run_game(config: &GameConfig, replay: Vec<Vec<i32>>, data_dir: &PathBuf) {
     if let Err(err) = std::env::set_current_dir(data_dir) {
         emit(Event::Error(format!(
             "cannot enter data directory {}: {err}",
@@ -287,10 +308,15 @@ unsafe fn run_game(config: &GameConfig, data_dir: &PathBuf) {
         names.push(CString::new(name).unwrap_or_default());
         logs.push(vec![0; LOG_CAPACITY]);
 
+        // Decisions recorded in a saved game are replayed from the log
+        // before anyone is asked anything new.
+        let recorded = replay.get(i).map(Vec::as_slice).unwrap_or(&[]);
+        logs[i][..recorded.len()].copy_from_slice(recorded);
+
         let p = &mut (*g).p[i];
         p.name = names[i].as_ptr() as *mut c_char;
         p.choice_log = logs[i].as_mut_ptr();
-        p.choice_size = 0;
+        p.choice_size = recorded.len() as c_int;
         p.choice_pos = 0;
         if i == human {
             p.ai = 0;
@@ -311,6 +337,18 @@ unsafe fn run_game(config: &GameConfig, data_dir: &PathBuf) {
     }
 
     ffi::init_game(g);
+
+    let base = SavedGame {
+        seed: (*g).start_seed,
+        num_players: config.num_players,
+        expansion: config.expansion,
+        advanced: (*g).advanced != 0,
+        goals_disabled: config.goals_disabled,
+        takeovers_disabled: config.takeovers_disabled,
+        human_name: config.human_name.clone(),
+        logs: Vec::new(),
+    };
+    with_ctx(|ctx| ctx.base = Some(base));
 
     // Marks the game as a local (non-server) game, as the GTK client does.
     (*g).session_id = -1;
@@ -339,11 +377,43 @@ unsafe fn run_game(config: &GameConfig, data_dir: &PathBuf) {
     // Seats are rotated when the game begins, so ask where the human ended up.
     let human = with_ctx(|ctx| ctx.human).unwrap_or(0) as usize;
     let state = Box::new(snapshot::take(&*g, human, &[]));
-    emit(Event::GameOver { results, state });
+    let save = Box::new(saved_game(&*g, human));
+    emit(Event::GameOver { results, state, save });
 
     // `names` and `logs` are dropped here, after the engine is done with them.
     // The AI's shutdown hook is deliberately not called: it would write the
     // (unchanged) network weights back to disk.
+}
+
+/// The game so far, as seen at a moment when the human is to decide (or
+/// the game has ended).
+unsafe fn saved_game(g: &ffi::game, human: usize) -> SavedGame {
+    let mut save = with_ctx(|ctx| ctx.base.clone()).flatten().expect("game is running");
+    let n = g.num_players as usize;
+    save.logs = (0..n)
+        .map(|i| {
+            let seat = (human + i) % n;
+            let p = &g.p[seat];
+            // Other players may have answered ahead of the human; only what
+            // the engine has acted on (or asked alongside this decision)
+            // belongs to this position.
+            let len = if seat == human { p.choice_size } else { p.choice_unread_pos };
+            std::slice::from_raw_parts(p.choice_log, len.max(0) as usize).to_vec()
+        })
+        .collect();
+    save
+}
+
+/// The human has just made a new decision.  Anything the other players had
+/// recorded beyond this point belonged to a different future (an undone
+/// line of play), so forget it and let them decide afresh.
+unsafe fn drop_stale_choices(g: *mut ffi::game, human: c_int) {
+    for seat in 0..(*g).num_players as usize {
+        if seat as c_int != human {
+            let p = &mut (*g).p[seat];
+            p.choice_size = p.choice_unread_pos;
+        }
+    }
 }
 
 /// Decision callbacks for the human seat.
@@ -535,7 +605,9 @@ unsafe extern "C" fn human_make_choice(
 ) {
     let kind = ChoiceKind::from_raw(kind_raw);
     let args = [arg1, arg2, arg3];
-    let req_list = copy_in(list, nl);
+    // For an action choice the list is only an output buffer; what is in
+    // it beforehand is leftover memory.
+    let req_list = if kind == ChoiceKind::Action { Vec::new() } else { copy_in(list, nl) };
     let req_special = copy_in(special, ns);
     let referenced = referenced_cards(kind, &req_list, &req_special, args);
 
@@ -546,6 +618,7 @@ unsafe extern "C" fn human_make_choice(
         args,
         labels: Vec::new(),
         min_hand_cards: None,
+        save: saved_game(&*g, who as usize),
         state: snapshot::take(&*g, who as usize, &referenced),
     };
     match kind {
@@ -591,6 +664,7 @@ unsafe extern "C" fn human_make_choice(
                         emit(Event::Error(format!("self-check failed: {why}\n")));
                     }
                 }
+                drop_stale_choices(g, who);
                 return;
             }
 
@@ -601,7 +675,10 @@ unsafe extern "C" fn human_make_choice(
                     log_entry(g, who, &entry)
                 });
                 match outcome {
-                    Ok(()) => return,
+                    Ok(()) => {
+                        drop_stale_choices(g, who);
+                        return;
+                    }
                     Err(reason) => emit(Event::Rejected { reason }),
                 }
             }

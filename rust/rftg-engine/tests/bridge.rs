@@ -8,7 +8,7 @@ use rftg_engine::{
 };
 
 fn config(seed: u32) -> GameConfig {
-    GameConfig { seed: Some(seed), ..GameConfig::default() }
+    GameConfig { seed: Some(seed), advanced: false, ..GameConfig::default() }
 }
 
 #[test]

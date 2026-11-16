@@ -7,6 +7,7 @@
 
 mod images;
 mod model;
+mod storage;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -22,11 +23,12 @@ use dioxus::prelude::*;
 use futures_channel::mpsc::UnboundedReceiver;
 use futures_util::StreamExt;
 use rftg_engine::{
-    default_data_dir, start_game, Event, GameConfig, GameHandle, Reply, EXPANSIONS,
+    default_data_dir, resume_game, start_game, Event, GameConfig, GameHandle, Reply, SavedGame,
+    EXPANSIONS,
 };
 
 use images::ImageBundle;
-use model::{Status, Table};
+use model::Table;
 use view::{Board, Controls};
 
 const CSS: &str = include_str!("../assets/style.css");
@@ -70,6 +72,15 @@ fn main() {
     dioxus::LaunchBuilder::desktop().with_cfg(config).launch(App);
 }
 
+/// How a game gets going.
+enum Begin {
+    /// Deal a new game with the options chosen in the top bar.
+    New,
+    /// Continue from a save.  `same_game` is an undo or redo within the game
+    /// on screen, as opposed to loading a different one.
+    Resume { save: SavedGame, same_game: bool },
+}
+
 /// Let the AI answer the pending decision, if there is one.
 fn step(mut table: Signal<Table>, session: Signal<Option<GameHandle>>) {
     if table.peek().pending.is_none() {
@@ -93,16 +104,27 @@ fn App() -> Element {
 
     let mut players = use_signal(|| 2u8);
     let mut expansion = use_signal(|| 0u8);
-    let mut advanced = use_signal(|| false);
+    let mut advanced = use_signal(|| true);
 
-    // Engine events arrive here from a forwarding thread (see `new_game`).
+    // Engine events arrive here from a forwarding thread (see `begin`).
     let events = use_coroutine(move |mut rx: UnboundedReceiver<(u64, Event)>| async move {
         while let Some((game, event)) = rx.next().await {
             if game != *generation.peek() {
                 continue;
             }
             let is_choice = matches!(event, Event::Choice(_));
+            let is_end = matches!(event, Event::GameOver { .. });
             table.write().apply(event);
+
+            // Keep the game in progress on disk, so it survives closing
+            // the window; a finished game has nothing left to resume.
+            if is_choice {
+                if let Some(save) = table.peek().current_save() {
+                    storage::write_autosave(&save);
+                }
+            } else if is_end {
+                storage::clear_autosave();
+            }
 
             if is_choice && *auto.peek() {
                 let seq = table.peek().choice_seq;
@@ -118,24 +140,39 @@ fn App() -> Element {
         }
     });
 
-    let mut new_game = move || {
+    let mut begin = move |how: Begin| {
         if let Some(old) = session.write().take() {
             old.quit();
         }
         let game = *generation.peek() + 1;
         generation.set(game);
 
-        let config = GameConfig {
-            num_players: players(),
-            expansion: expansion(),
-            advanced: advanced() && players() == 2,
-            human_name: "You".to_string(),
-            ..GameConfig::default()
+        let (started, fresh) = match how {
+            Begin::New => {
+                let config = GameConfig {
+                    num_players: players(),
+                    expansion: expansion(),
+                    advanced: advanced() && players() == 2,
+                    human_name: "You".to_string(),
+                    ..GameConfig::default()
+                };
+                (start_game(config, default_data_dir()), Table::new_game())
+            }
+            Begin::Resume { save, same_game } => {
+                if !same_game {
+                    // Show the loaded game's options in the top bar.
+                    players.set(save.num_players);
+                    expansion.set(save.expansion);
+                    advanced.set(save.advanced);
+                }
+                let fresh = table.peek().resuming(same_game);
+                (resume_game(save, default_data_dir()), fresh)
+            }
         };
 
-        match start_game(config, default_data_dir()) {
+        match started {
             Ok(mut handle) => {
-                table.set(Table::new_game());
+                table.set(fresh);
                 let rx = handle.take_events().expect("fresh game has its events");
                 let tx = events.tx();
                 std::thread::spawn(move || {
@@ -153,11 +190,58 @@ fn App() -> Element {
         }
     };
 
-    // Deal a game as soon as the window opens (after the first render, so
-    // the signal writes do not happen while rendering).
+    // When the window opens, pick up the game that was in progress last
+    // time, or deal a new one.  (After the first render, so the signal
+    // writes do not happen while rendering.)
     use_hook(|| {
-        spawn(async move { new_game() });
+        spawn(async move {
+            match storage::take_autosave() {
+                Some(save) => begin(Begin::Resume { save, same_game: false }),
+                None => begin(Begin::New),
+            }
+        });
     });
+
+    // Undo, redo and loading all hand the seat back to the player.
+    let mut go_to = move |save: Option<SavedGame>| {
+        if let Some(save) = save {
+            auto.set(false);
+            begin(Begin::Resume { save, same_game: true });
+        }
+    };
+
+    let save_to_file = move |_| {
+        let Some(save) = table.peek().current_save() else { return };
+        spawn(async move {
+            let picked = rfd::AsyncFileDialog::new()
+                .set_title("Save game")
+                .set_file_name("game.rftg")
+                .save_file()
+                .await;
+            if let Some(file) = picked {
+                if let Err(err) = std::fs::write(file.path(), save.to_text()) {
+                    table.write().error = Some(format!("Could not save the game: {err}"));
+                }
+            }
+        });
+    };
+
+    let load_from_file = move |_| {
+        spawn(async move {
+            let picked = rfd::AsyncFileDialog::new().set_title("Load game").pick_file().await;
+            let Some(file) = picked else { return };
+            let loaded = std::fs::read_to_string(file.path())
+                .map_err(|err| err.to_string())
+                .and_then(|text| SavedGame::from_text(&text));
+            match loaded {
+                Ok(save) => {
+                    auto.set(false);
+                    begin(Begin::Resume { save, same_game: false });
+                }
+                Err(err) => table.write().error = Some(format!("Could not load that file: {err}")),
+            }
+        });
+    };
 
     let controls = Controls {
         card: use_callback(move |index| table.write().toggle_card(index)),
@@ -176,7 +260,10 @@ fn App() -> Element {
 
     let t = table.read();
     let max_players = EXPANSIONS[expansion() as usize].max_players;
-    let playing = t.status == Status::Playing;
+    let undo = t.undo_target();
+    let redo = t.redo_target();
+    let round = t.round_target();
+    let can_save = t.current_save().is_some();
 
     rsx! {
         style { {CSS} }
@@ -194,6 +281,30 @@ fn App() -> Element {
                 }
 
                 div { class: "controls",
+                    button {
+                        class: "btn",
+                        disabled: undo.is_none(),
+                        title: "Take back your last decision",
+                        onclick: move |_| go_to(table.peek().undo_target()),
+                        "Undo"
+                    }
+                    button {
+                        class: "btn",
+                        disabled: round.is_none(),
+                        title: "Go back to choosing actions for this round",
+                        onclick: move |_| go_to(table.peek().round_target()),
+                        "Undo round"
+                    }
+                    button {
+                        class: "btn",
+                        disabled: redo.is_none(),
+                        title: "Redo the decision you took back",
+                        onclick: move |_| go_to(table.peek().redo_target()),
+                        "Redo"
+                    }
+
+                    span { class: "divider" }
+
                     label { class: "toggle", title: "Let the AI answer all of your decisions",
                         input {
                             r#type: "checkbox",
@@ -254,9 +365,14 @@ fn App() -> Element {
                     }
                     button {
                         class: "btn",
-                        onclick: move |_| new_game(),
-                        if playing { "Restart" } else { "New game" }
+                        onclick: move |_| begin(Begin::New),
+                        "New game"
                     }
+
+                    span { class: "divider" }
+
+                    button { class: "btn", disabled: !can_save, onclick: save_to_file, "Save" }
+                    button { class: "btn", onclick: load_from_file, "Load" }
                 }
             }
 

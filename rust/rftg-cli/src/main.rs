@@ -17,7 +17,8 @@ Usage: rftg-cli [options]
 
   -p, --players N     number of players, including you (default 2)
   -e, --expansion N   expansion level, 0 = base game (default 0)
-  -a, --advanced      two-player advanced game
+      --basic         two-player game with one action per round
+                      (the default is the two-player advanced game)
   -s, --seed N        fixed random seed
   -n, --name NAME     your name (default \"Human\")
       --auto          let the AI make all of your choices (bridge smoke test)
@@ -47,7 +48,7 @@ fn parse_args() -> Result<Options, String> {
         match arg.as_str() {
             "-p" | "--players" => config.num_players = value(&arg, &mut args)?,
             "-e" | "--expansion" => config.expansion = value(&arg, &mut args)?,
-            "-a" | "--advanced" => config.advanced = true,
+            "--basic" => config.advanced = false,
             "-s" | "--seed" => config.seed = Some(value(&arg, &mut args)?),
             "-n" | "--name" => config.human_name = value(&arg, &mut args)?,
             "--auto" => auto = true,
@@ -106,7 +107,7 @@ fn main() -> ExitCode {
                     game.reply(prompt(request));
                 }
             }
-            Event::GameOver { results, state } => {
+            Event::GameOver { results, state, .. } => {
                 print_state(&state);
                 println!("\nFinal scores:");
                 for r in &results {

@@ -4,6 +4,7 @@
 //! across threads and held by a UI for as long as it likes.
 
 use crate::ffi;
+use crate::save::SavedGame;
 
 /// Options for a new game against the AI.  The human always sits in seat 0.
 #[derive(Clone, Debug)]
@@ -12,7 +13,8 @@ pub struct GameConfig {
     pub num_players: u8,
     /// Expansion level (0 = base game), see `EXP_*` in `rftg.h`.
     pub expansion: u8,
-    /// Two-player advanced game (two actions per round).
+    /// Two-player advanced game (two actions per round).  On by default;
+    /// ignored with more than two players.
     pub advanced: bool,
     pub goals_disabled: bool,
     pub takeovers_disabled: bool,
@@ -26,7 +28,7 @@ impl Default for GameConfig {
         GameConfig {
             num_players: 2,
             expansion: 0,
-            advanced: false,
+            advanced: true,
             goals_disabled: false,
             takeovers_disabled: false,
             seed: None,
@@ -159,6 +161,9 @@ pub struct ChoiceRequest {
     /// For `Payment`: the fewest cards from `list` that pay for the card
     /// when no tableau powers are used (`None` if cards alone cannot pay).
     pub min_hand_cards: Option<usize>,
+    /// The game up to (not including) this decision.  Resuming from it
+    /// brings the engine back to exactly this request.
+    pub save: SavedGame,
     /// Game state at the moment of the choice, from the human's point of view.
     pub state: Snapshot,
 }
@@ -225,7 +230,7 @@ pub enum Event {
     /// The last answer was illegal; the same choice is still pending.
     Rejected { reason: String },
     /// The game finished normally.
-    GameOver { results: Vec<PlayerResult>, state: Box<Snapshot> },
+    GameOver { results: Vec<PlayerResult>, state: Box<Snapshot>, save: Box<SavedGame> },
     /// The game was abandoned via [`Reply::Quit`] or a dropped handle.
     Aborted,
     /// The engine reported an error (`display_error`).

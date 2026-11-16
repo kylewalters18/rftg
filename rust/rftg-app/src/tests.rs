@@ -5,7 +5,10 @@ use std::cell::RefCell;
 use std::sync::Mutex;
 
 use dioxus::prelude::*;
-use rftg_engine::{default_data_dir, start_game, ChoiceKind, Event, GameConfig, Reply};
+use rftg_engine::{
+    default_data_dir, resume_game, start_game, ChoiceKind, ChoiceRequest, Event, GameConfig,
+    GameHandle, Reply, SavedGame,
+};
 
 use crate::model::{describe_choice, Status, Table};
 use crate::view::{Board, Controls};
@@ -327,8 +330,8 @@ fn games_can_be_played_by_clicking() {
 #[test]
 fn rejected_answer_reopens_the_decision() {
     let _turn = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-    let game = start_game(GameConfig { seed: Some(11), ..GameConfig::default() }, default_data_dir())
-        .expect("start game");
+    let config = GameConfig { seed: Some(11), advanced: false, ..GameConfig::default() };
+    let game = start_game(config, default_data_dir()).expect("start game");
     let mut table = Table::new_game();
     let next_choice = |table: &mut Table| loop {
         let event = game.events().recv().expect("engine hung up");
@@ -375,4 +378,200 @@ fn rejected_answer_reopens_the_decision() {
     assert_ne!(table.pending.as_ref().unwrap().kind, ChoiceKind::Action);
 
     game.quit();
+}
+
+// ---------------------------------------------------------------------------
+// Undo, redo, saving
+// ---------------------------------------------------------------------------
+
+/// A game and the table following it, driven the way `main.rs` drives them.
+struct Live {
+    game: Option<GameHandle>,
+    table: Table,
+}
+
+impl Live {
+    fn start(config: GameConfig) -> Live {
+        let game = start_game(config, default_data_dir()).expect("start game");
+        let mut live = Live { game: Some(game), table: Table::new_game() };
+        live.settle();
+        live
+    }
+
+    /// Apply events until the engine wants a decision or the game ends.
+    fn settle(&mut self) {
+        let game = self.game.as_ref().unwrap();
+        while self.table.pending.is_none() && self.table.status == Status::Playing {
+            let event = game.events().recv().expect("engine hung up");
+            if let Event::Error(text) = &event {
+                panic!("engine error: {text}");
+            }
+            self.table.apply(event);
+        }
+    }
+
+    fn pending(&self) -> ChoiceRequest {
+        self.table.pending.clone().expect("a pending decision")
+    }
+
+    fn reply(&mut self, reply: Reply) {
+        assert!(self.game.as_ref().unwrap().reply(reply));
+        self.table.answered();
+    }
+
+    fn ai(&mut self) {
+        self.reply(Reply::AskAi);
+        self.settle();
+    }
+
+    /// What the Undo, Redo and Load buttons do.
+    fn go_to(&mut self, save: Option<SavedGame>, same_game: bool) {
+        let save = save.expect("somewhere to go");
+        self.game.take().unwrap().quit();
+        self.table = self.table.resuming(same_game);
+        assert!(self.table.rewinding);
+        self.game = Some(resume_game(save, default_data_dir()).expect("resume game"));
+        self.settle();
+        assert!(!self.table.rewinding);
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if let Some(game) = self.game.take() {
+            game.quit();
+        }
+    }
+}
+
+#[test]
+fn undo_redo_and_saving() {
+    let _turn = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+
+    // The default game is the two-player advanced game.
+    let config = GameConfig { seed: Some(31), ..GameConfig::default() };
+    assert!(config.advanced && config.num_players == 2);
+    let mut live = Live::start(config);
+
+    // Nothing to take back at the first decision.
+    assert!(live.table.undo_target().is_none());
+    assert!(live.table.redo_target().is_none());
+    assert!(live.table.round_target().is_none());
+    assert_eq!(live.table.current_save().unwrap().human_choices(), 0);
+
+    // Play a few decisions, remembering each.
+    let mut asked = vec![live.pending()];
+    for _ in 0..7 {
+        live.ai();
+        asked.push(live.pending());
+    }
+    assert!(asked[1].state.advanced);
+    assert!(live.table.redo_target().is_none());
+
+    // Undo goes back one decision at a time, and Redo forward again.
+    live.go_to(live.table.undo_target(), true);
+    assert_eq!(live.pending(), asked[6]);
+    live.go_to(live.table.undo_target(), true);
+    assert_eq!(live.pending(), asked[5]);
+    live.go_to(live.table.redo_target(), true);
+    assert_eq!(live.pending(), asked[6]);
+    live.go_to(live.table.redo_target(), true);
+    assert_eq!(live.pending(), asked[7]);
+    assert!(live.table.redo_target().is_none());
+
+    // Making the same decision again after an undo keeps Redo available.
+    live.go_to(live.table.undo_target(), true);
+    live.go_to(live.table.undo_target(), true);
+    assert_eq!(live.pending(), asked[5]);
+    live.ai();
+    assert_eq!(live.pending(), asked[6]);
+    assert_eq!(live.table.redo_target().unwrap(), asked[7].save);
+
+    // Undo round returns to the last choice of actions.
+    let last_action = asked[..6].iter().rposition(|r| r.kind == ChoiceKind::Action).unwrap();
+    live.go_to(live.table.round_target(), true);
+    assert_eq!(live.pending(), asked[last_action]);
+
+    // Choosing different actions there starts a new line of play: the old
+    // future is gone, and the earlier past is still there.
+    let options = crate::model::options(&live.pending());
+    let original = &asked[last_action + 1].save.logs[0];
+    let own = asked[last_action].save.logs[0].len();
+    let before = [original[own + 3], original[own + 4]];
+    let fresh: Vec<usize> = (0..options.len())
+        .filter(|&i| ![3, 5].contains(&i) && !before.contains(&(i as i32 + 1)))
+        .take(2)
+        .collect();
+    for &i in &fresh {
+        live.table.toggle_option(i);
+    }
+    let answer = live.table.answer().expect("two actions picked");
+    assert_ne!(answer.list, before);
+    live.reply(Reply::Answer(answer));
+
+    // While the others are still deciding, Undo takes that answer back.
+    assert_eq!(live.table.undo_target().unwrap(), asked[last_action].save);
+    live.settle();
+    assert!(live.table.error.is_none());
+    assert_ne!(live.pending(), asked[last_action + 1]);
+    assert!(live.table.redo_target().is_none());
+    live.go_to(live.table.undo_target(), true);
+    assert_eq!(live.pending(), asked[last_action]);
+    live.go_to(live.table.redo_target(), true);
+
+    // Saving and loading through the file format lands on the same decision.
+    let here = live.pending();
+    let text = live.table.current_save().unwrap().to_text();
+    live.ai();
+    live.go_to(Some(SavedGame::from_text(&text).unwrap()), false);
+    assert_eq!(live.pending(), here);
+    // A loaded game starts its own history.
+    assert!(live.table.undo_target().is_none());
+
+    // Play it out; the last decision can still be taken back afterwards.
+    let mut last = live.pending();
+    while live.table.status == Status::Playing {
+        last = live.pending();
+        live.ai();
+    }
+    assert_eq!(live.table.status, Status::Finished);
+    assert_eq!(live.table.current_save(), live.table.final_save);
+    assert_eq!(live.table.undo_target().unwrap(), last.save);
+    live.go_to(live.table.undo_target(), true);
+    assert_eq!(live.pending(), last);
+    assert_eq!(live.table.status, Status::Playing);
+}
+
+#[test]
+fn autosave_round_trip() {
+    let path = std::env::temp_dir().join(format!("rftg-autosave-test-{}", std::process::id()));
+    std::env::set_var("RFTG_AUTOSAVE", path.join("nested").join("autosave.rftg"));
+
+    assert!(crate::storage::take_autosave().is_none());
+
+    let save = SavedGame {
+        seed: 5,
+        num_players: 2,
+        expansion: 0,
+        advanced: true,
+        goals_disabled: false,
+        takeovers_disabled: false,
+        human_name: "You".into(),
+        logs: vec![vec![2, 0, 2, 1, 2, 0], vec![]],
+    };
+    crate::storage::write_autosave(&save);
+    assert_eq!(crate::storage::take_autosave(), Some(save.clone()));
+    // Taking it removes it, until the next decision writes it again.
+    assert!(crate::storage::take_autosave().is_none());
+
+    crate::storage::write_autosave(&save);
+    crate::storage::clear_autosave();
+    assert!(crate::storage::take_autosave().is_none());
+
+    // A damaged file is ignored (and removed) rather than loaded.
+    std::fs::write(path.join("nested").join("autosave.rftg"), "RFTG Save\ngarbage").unwrap();
+    assert!(crate::storage::take_autosave().is_none());
+
+    std::env::remove_var("RFTG_AUTOSAVE");
+    let _ = std::fs::remove_dir_all(path);
 }

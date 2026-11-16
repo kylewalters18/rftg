@@ -3,7 +3,7 @@
 //! Nothing here depends on Dioxus, so it can be tested on its own.
 
 use rftg_engine::{
-    action_name, Answer, ChoiceKind, ChoiceRequest, Event, PlayerResult, Snapshot,
+    action_name, Answer, ChoiceKind, ChoiceRequest, Event, PlayerResult, SavedGame, Snapshot,
 };
 
 /// Keep the log from growing without bound over many games.
@@ -27,6 +27,42 @@ pub enum Status {
     Aborted,
 }
 
+/// A decision the player has been asked for, and the game leading up to it.
+#[derive(Clone, Debug)]
+struct Checkpoint {
+    save: SavedGame,
+    kind: ChoiceKind,
+}
+
+/// The decisions of the current game in order, for undo and redo.  Going
+/// back means resuming the game from an earlier checkpoint's save.
+#[derive(Clone, Debug, Default)]
+pub struct Timeline {
+    points: Vec<Checkpoint>,
+    /// The checkpoint of the latest decision the engine asked for.
+    cursor: Option<usize>,
+}
+
+impl Timeline {
+    /// The engine is asking for a decision.
+    fn arrive(&mut self, request: &ChoiceRequest) {
+        let own = |save: &SavedGame| save.logs.first().cloned().unwrap_or_default();
+        let log = own(&request.save);
+
+        // Arriving at a known point (after an undo, or by repeating the
+        // same answer) keeps the later points, so they can be redone.
+        if let Some(known) = self.points.iter().position(|p| own(&p.save) == log) {
+            self.cursor = Some(known);
+            return;
+        }
+        // A new decision: later points belonged to a line of play that has
+        // now been abandoned.
+        self.points.retain(|p| own(&p.save).len() < log.len());
+        self.points.push(Checkpoint { save: request.save.clone(), kind: request.kind });
+        self.cursor = Some(self.points.len() - 1);
+    }
+}
+
 /// Everything the table view renders.
 #[derive(Clone, Debug)]
 pub struct Table {
@@ -46,6 +82,12 @@ pub struct Table {
     pub results: Vec<PlayerResult>,
     /// Most recent engine error.
     pub error: Option<String>,
+    pub timeline: Timeline,
+    /// The whole game, once it has finished.
+    pub final_save: Option<SavedGame>,
+    /// The engine is replaying recorded decisions (after an undo or a load)
+    /// and has not caught up yet.
+    pub rewinding: bool,
 }
 
 impl Default for Table {
@@ -60,6 +102,9 @@ impl Default for Table {
             log: Vec::new(),
             results: Vec::new(),
             error: None,
+            timeline: Timeline::default(),
+            final_save: None,
+            rewinding: false,
         }
     }
 }
@@ -68,6 +113,68 @@ impl Table {
     /// A table waiting for the first events of a new game.
     pub fn new_game() -> Self {
         Table { status: Status::Playing, ..Table::default() }
+    }
+
+    /// A table for a game that is being resumed from a save.  With
+    /// `same_game` (undo and redo) the history is kept and the old position
+    /// stays on screen until the engine has caught up.
+    pub fn resuming(&self, same_game: bool) -> Self {
+        let mut table = Table { status: Status::Playing, rewinding: true, ..Table::default() };
+        if same_game {
+            table.timeline = self.timeline.clone();
+            table.state = self.state.clone();
+            table.choice_seq = self.choice_seq;
+        }
+        table
+    }
+
+    /// Index of the checkpoint Undo goes back to.
+    fn undo_index(&self) -> Option<usize> {
+        let cursor = self.timeline.cursor?;
+        if self.pending.is_some() {
+            // Back to the previous decision.
+            cursor.checked_sub(1)
+        } else {
+            // Already answered (or the game is over): take that answer back.
+            Some(cursor)
+        }
+    }
+
+    /// Where Undo would take the game, if anywhere.
+    pub fn undo_target(&self) -> Option<SavedGame> {
+        self.undo_index().map(|i| self.timeline.points[i].save.clone())
+    }
+
+    /// Where Redo would take the game: the next decision that was undone.
+    pub fn redo_target(&self) -> Option<SavedGame> {
+        let next = self.timeline.cursor? + 1;
+        // Only from a decision; not while the other players are busy.
+        self.pending.as_ref()?;
+        self.timeline.points.get(next).map(|p| p.save.clone())
+    }
+
+    /// Where "Undo round" would take the game: the most recent choice of
+    /// actions before the current decision.
+    pub fn round_target(&self) -> Option<SavedGame> {
+        let last = self.undo_index()?;
+        self.timeline.points[..=last]
+            .iter()
+            .rev()
+            .find(|p| p.kind == ChoiceKind::Action)
+            .map(|p| p.save.clone())
+    }
+
+    /// The game as it stands, for saving.
+    pub fn current_save(&self) -> Option<SavedGame> {
+        if let Some(request) = &self.pending {
+            return Some(request.save.clone());
+        }
+        if let Some(save) = &self.final_save {
+            return Some(save.clone());
+        }
+        // Waiting on the other players: the decision just made is not in
+        // any save yet, so this is the position before it.
+        self.timeline.cursor.map(|i| self.timeline.points[i].save.clone())
     }
 
     pub fn apply(&mut self, event: Event) {
@@ -81,9 +188,17 @@ impl Table {
                     }
                 }
             }
-            Event::State(state) => self.state = Some(*state),
+            // While replaying after an undo, keep showing the old position
+            // rather than flickering through the whole game again.
+            Event::State(state) => {
+                if !self.rewinding {
+                    self.state = Some(*state);
+                }
+            }
             Event::Choice(request) => {
                 self.state = Some(request.state.clone());
+                self.timeline.arrive(&request);
+                self.rewinding = false;
                 self.pending = Some(*request);
                 self.submitted = None;
                 self.draft = Draft::default();
@@ -98,7 +213,9 @@ impl Table {
                 }
                 self.error = Some(reason);
             }
-            Event::GameOver { results, state } => {
+            Event::GameOver { results, state, save } => {
+                self.final_save = Some(*save);
+                self.rewinding = false;
                 self.state = Some(*state);
                 self.pending = None;
                 self.results = results;

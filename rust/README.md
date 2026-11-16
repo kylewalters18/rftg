@@ -14,12 +14,15 @@ Groundwork for a new desktop UI. The rules engine and AI stay in C
   hand and the game log, and you play by clicking: cards and options that a
   decision is about are highlighted, and the prompt panel confirms your
   picks. Any decision can be handed to the AI, as can the whole seat
-  (Auto-play). Card art is served to the webview straight from
+  (Auto-play). Undo, Undo round and Redo step through your decisions, Save
+  and Load use the old client's save format, and the game in progress is
+  picked up again the next time the app opens. Card art is served to the webview straight from
   `../src/images.data` over an `rftg://` protocol.
 
 ```sh
 just app                    # open the desktop app
-just cli                    # play a 2-player base game against the AI
+just cli                    # play a 2-player advanced game against the AI
+just cli --basic            # one action per round instead of the advanced game
 just cli --players 4 -e 2   # more players / expansions
 just cli --auto --seed 42   # the AI plays your seat too (smoke test)
 just test-rust
@@ -44,4 +47,7 @@ line tools provide it). Data files (`cards.txt`, `network/`) are read from
   be handed to the AI. A world holding several goods can only be picked
   once when consuming.
 - The app does not show goals or the action cards yet.
-- No undo, save/load, or online play yet.
+- Games are against the AI only; there is no online play.
+- Undo works by replaying the game from the start with the recorded
+  decisions, so every decision carries a save of the game up to that point
+  (`ChoiceRequest::save`). Campaign saves from the old client are refused.

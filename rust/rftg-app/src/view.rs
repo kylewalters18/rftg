@@ -142,7 +142,9 @@ pub fn Board(table: ReadSignal<Table>, controls: Controls) -> Element {
                 if let Some(seats) = seats {
                     {seats}
                 } else {
-                    p { class: "empty big", "No game in progress" }
+                    p { class: "empty big",
+                        if t.rewinding { "Loading the game" } else { "No game in progress" }
+                    }
                 }
             }
             aside { class: "side",
@@ -379,6 +381,10 @@ fn Prompt(table: ReadSignal<Table>) -> Element {
                     "Let the AI decide"
                 }
             }
+        },
+        (Status::Playing, None) if t.rewinding => rsx! {
+            p { class: "prompt-kicker", "One moment" }
+            p { class: "prompt-title thinking", "Replaying the game to that point" }
         },
         (Status::Playing, None) => rsx! {
             p { class: "prompt-kicker", "Working" }
