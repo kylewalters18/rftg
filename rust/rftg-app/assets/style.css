@@ -222,13 +222,17 @@ b { font-weight: 650; font-variant-numeric: tabular-nums; }
 
 .tableau {
   min-height: 0;
+  overflow: hidden;
   padding: 10px 12px 8px;
   background:
     linear-gradient(180deg, color-mix(in srgb, var(--tint) 17%, var(--bg)), color-mix(in srgb, var(--tint) 9%, var(--bg)));
 }
 
 .status {
-  display: flex;
+  /* Name on the left; stats centred on the whole bar, not the space left
+     over after the name. */
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
   gap: 12px;
   /* Fixed, so a chosen action (drawn a little larger) never resizes the
@@ -239,7 +243,7 @@ b { font-weight: 650; font-variant-numeric: tabular-nums; }
   border-top: 1px solid color-mix(in srgb, var(--tint) 45%, var(--line));
   border-bottom: 1px solid var(--line);
 }
-.who { font-weight: 650; display: inline-flex; align-items: center; gap: 7px; color: color-mix(in srgb, var(--tint) 55%, var(--text)); }
+.who { font-weight: 650; display: inline-flex; justify-self: start; min-width: 0; align-items: center; gap: 7px; color: color-mix(in srgb, var(--tint) 55%, var(--text)); }
 .tag {
   font-size: 10px;
   font-weight: 700;
@@ -249,7 +253,7 @@ b { font-weight: 650; font-variant-numeric: tabular-nums; }
   border-radius: 999px;
   background: color-mix(in srgb, var(--tint) 22%, transparent);
 }
-.status-items { display: flex; align-items: center; gap: 14px; margin: 0 auto; }
+.status-items { display: flex; align-items: center; gap: 14px; }
 .stat { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); }
 .stat .icon { width: 24px; height: 24px; }
 .stat b { color: var(--text); font-size: 14.5px; }
@@ -280,32 +284,25 @@ b { font-weight: 650; font-variant-numeric: tabular-nums; }
 
 /*
  * A tableau, laid out like the original client: a grid of --cols columns
- * and --rows rows (at least two, so cards keep their size as it grows).
- * When the rows do not fit one under the other, each row overlaps the one
- * above, leaving the top of its cards (name, cost, powers) showing, and
- * sits a little to the right of it.
+ * that always spans the full width, so cards keep their size however many
+ * there are.  Rows (--rows, at least two) share the height: each row starts
+ * a fraction of the height below the one above and covers its lower part,
+ * leaving the top of its cards (name, cost, powers) showing.  The last row
+ * may run off the bottom; the preview shows any card whole.  Odd rows sit a
+ * little to the right.
  */
 .fit.rows {
   --shift: 8px;
-  /* Share of a card left showing when the next row covers it. */
-  --peek-r: 0.5;
   display: block;
   position: relative;
 }
 .fit.rows > .card {
-  --h-max: calc((100cqh - 4px) / (1 + var(--peek-r) * (var(--rows) - 1)));
-  --w: min(
-    calc((100cqw - (var(--cols) - 1) * var(--gap) - (var(--rows) - 1) * var(--shift)) / var(--cols)),
-    calc(var(--h-max) * var(--card-ratio))
-  );
+  --w: calc((100cqw - (var(--cols) - 1) * var(--gap) - var(--shift)) / var(--cols));
   --h: calc(var(--w) / var(--card-ratio));
-  --step: min(
-    calc(var(--h) + var(--gap)),
-    calc((100cqh - 4px - var(--h)) / max(var(--rows) - 1, 1))
-  );
+  --step: min(calc(var(--h) * 1.1), calc((100cqh - 2px) / var(--rows)));
   position: absolute;
   width: var(--w);
-  left: calc(var(--col) * (var(--w) + var(--gap)) + var(--row) * var(--shift));
+  left: calc(var(--col) * (var(--w) + var(--gap)) + var(--odd) * var(--shift));
   top: calc(2px + var(--row) * var(--step));
 }
 

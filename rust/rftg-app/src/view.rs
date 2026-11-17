@@ -277,8 +277,8 @@ fn Seat(
     marks: Vec<Marks>,
 ) -> Element {
     let actions: Vec<i32> = player.actions.iter().copied().filter(|&a| a >= 0).collect();
-    // As in the original client: six columns, and always room for two
-    // rows, so the cards keep their size as the tableau grows.
+    // As in the original client: six columns spanning the full width, and
+    // the height shared by at least two rows, which overlap as needed.
     let rows = player.tableau.len().div_ceil(TABLEAU_COLUMNS).max(2);
     let military = if player.military >= 0 {
         format!("+{}", player.military)
@@ -373,7 +373,7 @@ fn Card(card: CardView, marks: Marks, slot: Option<(usize, usize)>) -> Element {
     rsx! {
         div {
             class: "{class}",
-            style: slot.map(|(col, row)| format!("--col: {col}; --row: {row}")),
+            style: slot.map(|(col, row)| format!("--col: {col}; --row: {row}; --odd: {}", row % 2)),
             title: "{summary}",
             role: if marks.selectable { "button" },
             tabindex: if marks.selectable { "0" },
