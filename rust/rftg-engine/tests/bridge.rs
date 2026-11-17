@@ -77,7 +77,9 @@ fn games_run_through_the_bridge() {
     assert!(answered > 0 && delegated > 0 && messages > 0 && states > 0);
 
     // --- A second game in the same process: rejection, then quitting. ------
-    let game = start_game(config(9), default_data_dir()).expect("start second game");
+    // Without promo worlds the game opens with the discard, not a start world choice.
+    let game = start_game(GameConfig { promo: false, ..config(9) }, default_data_dir())
+        .expect("start second game");
 
     let request = loop {
         match game.events().recv().expect("engine hung up") {

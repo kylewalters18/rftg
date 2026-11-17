@@ -293,7 +293,7 @@ unsafe fn run_game(config: &GameConfig, replay: Vec<Vec<i32>>, data_dir: &PathBu
     (*g).advanced = (config.advanced && num_players == 2) as i8;
     (*g).goal_disabled = config.goals_disabled as i8;
     (*g).takeover_disabled = config.takeovers_disabled as i8;
-    (*g).promo = 0;
+    (*g).promo = config.promo as i8;
     (*g).camp = std::ptr::null_mut();
 
     // Player names must outlive the game; the engine keeps the pointers.
@@ -345,6 +345,7 @@ unsafe fn run_game(config: &GameConfig, replay: Vec<Vec<i32>>, data_dir: &PathBu
         advanced: (*g).advanced != 0,
         goals_disabled: config.goals_disabled,
         takeovers_disabled: config.takeovers_disabled,
+        promo: config.promo,
         human_name: config.human_name.clone(),
         logs: Vec::new(),
     };

@@ -767,6 +767,7 @@ mod tests {
                 advanced: true,
                 goals_disabled: false,
                 takeovers_disabled: false,
+                promo: false,
                 human_name: "Player".into(),
                 logs: vec![vec![], vec![]],
             },

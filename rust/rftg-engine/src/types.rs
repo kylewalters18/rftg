@@ -18,6 +18,11 @@ pub struct GameConfig {
     pub advanced: bool,
     pub goals_disabled: bool,
     pub takeovers_disabled: bool,
+    /// Shuffle the six promo start worlds in with the others, and deal each
+    /// player a choice of two start worlds even in the base game.  Always on
+    /// for new games; off only when replaying a save from before promo
+    /// worlds (or from the GTK client).
+    pub promo: bool,
     /// Fixed random seed; `None` seeds from the clock.
     pub seed: Option<u32>,
     pub human_name: String,
@@ -31,6 +36,7 @@ impl Default for GameConfig {
             advanced: true,
             goals_disabled: false,
             takeovers_disabled: false,
+            promo: true,
             seed: None,
             human_name: "Human".to_string(),
         }

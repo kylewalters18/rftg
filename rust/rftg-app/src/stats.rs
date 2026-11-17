@@ -288,6 +288,9 @@ pub struct GameRecord {
     pub advanced: bool,
     pub goals_disabled: bool,
     pub takeovers_disabled: bool,
+    /// Promo start worlds were in the deck (absent in older records).
+    #[serde(default)]
+    pub promo: bool,
 
     pub rounds: i32,
     /// VP chips left in the pool at the end.
@@ -368,6 +371,7 @@ impl GameRecord {
             advanced: save.advanced,
             goals_disabled: save.goals_disabled,
             takeovers_disabled: save.takeovers_disabled,
+            promo: save.promo,
             rounds: state.round.max(0),
             vp_pool: state.vp_pool.max(0),
             deck_size: state.deck_size,
@@ -852,6 +856,7 @@ mod tests {
             advanced: true,
             goals_disabled: false,
             takeovers_disabled: false,
+            promo: false,
             rounds: 10,
             vp_pool: 0,
             deck_size: 40,

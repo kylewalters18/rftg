@@ -15,6 +15,9 @@
 //!   1234567                    random seed
 //!   2 0                        players, expansion
 //!   1 0 0                      advanced, goals disabled, takeovers disabled
+//!                              (then " 1" for promo start worlds: these
+//!                              saves are ours only, as the GTK client
+//!                              cannot set up a promo game)
 //!   none                       campaign
 //!   12 0 0 2 3 5 0 ...         one line per player, the human first:
 //!                              log length, then the log entries
@@ -40,6 +43,7 @@ pub struct SavedGame {
     pub advanced: bool,
     pub goals_disabled: bool,
     pub takeovers_disabled: bool,
+    pub promo: bool,
     pub human_name: String,
     /// Each player's choice log, the human's first and then the others in
     /// seating order.
@@ -55,6 +59,7 @@ impl SavedGame {
             advanced: self.advanced,
             goals_disabled: self.goals_disabled,
             takeovers_disabled: self.takeovers_disabled,
+            promo: self.promo,
             seed: Some(self.seed),
             human_name: self.human_name.clone(),
         }
@@ -70,9 +75,10 @@ impl SavedGame {
         out.push_str(&format!("{SAVE_VERSION}\n{}\n", self.seed));
         out.push_str(&format!("{} {}\n", self.num_players, self.expansion));
         out.push_str(&format!(
-            "{} {} {}\n",
+            "{} {} {}",
             self.advanced as u8, self.goals_disabled as u8, self.takeovers_disabled as u8
         ));
+        out.push_str(if self.promo { " 1\n" } else { "\n" });
         out.push_str("none\n");
         for log in &self.logs {
             out.push_str(&format!("{} ", log.len()));
@@ -112,7 +118,9 @@ impl SavedGame {
 
         let seed = numbers::<u32>(line("seed")?, 1, "seed")?[0];
         let size = numbers::<u8>(line("game size")?, 2, "game size")?;
-        let flags = numbers::<u8>(line("game options")?, 3, "game options")?;
+        let options = line("game options")?;
+        let count = options.split_whitespace().count().clamp(3, 4);
+        let flags = numbers::<u8>(options, count, "game options")?;
         let (num_players, expansion) = (size[0], size[1]);
 
         let Some(info) = EXPANSIONS.get(expansion as usize) else {
@@ -154,6 +162,7 @@ impl SavedGame {
             advanced: flags[0] != 0,
             goals_disabled: flags[1] != 0,
             takeovers_disabled: flags[2] != 0,
+            promo: flags.get(3).is_some_and(|&f| f != 0),
             human_name,
             logs,
         })
@@ -197,6 +206,7 @@ mod tests {
             advanced: true,
             goals_disabled: false,
             takeovers_disabled: true,
+            promo: false,
             human_name: "Kim".into(),
             logs: vec![vec![2, 0, 2, 10, 11, 0, 0, 0, 2, 3, 5, 0], vec![2, 0, 2, 7, 9, 0]],
         }
@@ -210,6 +220,16 @@ mod tests {
         assert_eq!(SavedGame::from_text(&text).unwrap(), save);
         assert_eq!(save.human_choices(), 2);
         assert_eq!(save.config().seed, Some(save.seed));
+    }
+
+    #[test]
+    fn promo_flag_round_trips_and_stays_off_the_gtk_line() {
+        let save = SavedGame { promo: true, ..sample() };
+        let text = save.to_text();
+        assert!(text.contains("\n1 0 1 1\nnone\n"));
+        assert_eq!(SavedGame::from_text(&text).unwrap(), save);
+        assert!(sample().to_text().contains("\n1 0 1\nnone\n"));
+        assert!(SavedGame::from_text(&text.replace("1 0 1 1\n", "1 0 1 1 1\n")).is_err());
     }
 
     #[test]

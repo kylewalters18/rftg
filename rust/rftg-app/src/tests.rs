@@ -339,9 +339,24 @@ fn games_can_be_played_by_clicking() {
 }
 
 #[test]
+fn new_games_include_promo_start_worlds() {
+    // Promo worlds are always in, so everyone chooses a start world even in
+    // the base game; the six promo worlds must come up and play without a rejected answer.
+    for (expansion, seed) in [(0, 1), (0, 2), (1, 3), (4, 4)] {
+        let config = GameConfig { expansion, seed: Some(seed), ..GameConfig::default() };
+        let report = bot_game(config);
+        assert!(report.finished, "promo game did not finish: {report:?}");
+        assert!(report.rejected.is_empty(), "answers rejected: {:?}", report.rejected);
+        assert!(report.answered.get("Start").copied().unwrap_or(0) > 0, "no start world choice offered");
+        assert!(GameConfig::default().promo);
+    }
+}
+
+#[test]
 fn rejected_answer_reopens_the_decision() {
     let _turn = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-    let config = GameConfig { seed: Some(11), advanced: false, ..GameConfig::default() };
+    // Without promo worlds the opening discard is the first decision.
+    let config = GameConfig { seed: Some(11), advanced: false, promo: false, ..GameConfig::default() };
     let game = start_game(config, default_data_dir()).expect("start game");
     let mut table = Table::new_game();
     let next_choice = |table: &mut Table| loop {
@@ -567,6 +582,7 @@ fn autosave_round_trip() {
         advanced: true,
         goals_disabled: false,
         takeovers_disabled: false,
+        promo: false,
         human_name: "Player".into(),
         logs: vec![vec![2, 0, 2, 1, 2, 0], vec![]],
     };
