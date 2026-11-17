@@ -25,6 +25,7 @@ fn render(table: &Table) -> String {
         let table = use_signal(|| RENDERING.with(|t| t.borrow_mut().take().unwrap()));
         let controls = Controls {
             card: Callback::new(|_| {}),
+            others: Callback::new(|_| {}),
             option: Callback::new(|_| {}),
             confirm: Callback::new(|_| {}),
             ai: Callback::new(|_| {}),
@@ -92,7 +93,7 @@ fn board_renders_a_game_in_progress() {
     let config = GameConfig {
         seed: Some(5),
         num_players: 3,
-        human_name: "You".into(),
+        human_name: "Player".into(),
         ..GameConfig::default()
     };
 
@@ -122,17 +123,24 @@ fn board_renders_a_game_in_progress() {
         assert!(html.contains(&format!("card/{:03}", card.design)), "missing {}", card.name);
     }
     assert!(html.contains("rftg://localhost/cardback") || html.contains("rftg.localhost/cardback"));
-    assert!(html.contains("Your decision"));
     assert!(html.contains("Choose how to pay for"));
     // The payment can be made by clicking: hand cards are selectable and
     // the prompt offers to confirm or hand over to the AI.
     assert!(html.contains("card eligible selectable"));
     assert!(html.contains("Pay nothing"));
-    assert!(html.contains("Let the AI decide"));
     assert!(html.contains("from hand") || html.contains("Cards from hand alone"));
-    assert!(html.contains("Game log"));
-    assert_eq!(html.matches("<section class=\"seat").count(), 3);
-    assert_eq!(html.matches("<section class=\"seat you\"").count(), 1);
+    assert!(html.contains("aria-label=\"Game log\""));
+    // One tableau per player, the player's own (blue) last, then the
+    // action bar and the hand, in that order.
+    assert_eq!(html.matches("<section class=\"seat ").count(), 3);
+    let you = html.rfind("<section class=\"seat tint-0\"").expect("own seat");
+    let bar = html.find("<section class=\"actionbar").expect("action bar");
+    let hand = html.find("<section class=\"hand\"").expect("hand");
+    assert!(html.find("<section class=\"seat tint-1\"").unwrap() < you && you < bar && bar < hand);
+    // Status bars and the side column.
+    assert_eq!(html.matches("title=\"VP chips / total score so far\"").count(), 3);
+    assert!(html.contains("class=\"counters\"") && html.contains("class=\"phases\""));
+    assert!(html.contains("class=\"btn primary done\""));
     if let Ok(path) = std::env::var("RFTG_DUMP_HTML") {
         std::fs::write(path, &html).unwrap();
     }
@@ -140,7 +148,7 @@ fn board_renders_a_game_in_progress() {
     // And the finished game shows the scores.
     let html = render(&last);
     assert!(html.contains("Game over"));
-    assert!(html.contains("class=\"winner\""));
+    assert!(html.contains("class=\"result winner\""));
 }
 
 #[test]
@@ -220,7 +228,14 @@ fn click_through(table: &mut Table, turn: usize) -> bool {
         }
         Trade | Windfall | Keep => table.toggle_card(list[0]),
         Consume | Produce => table.toggle_option(turn % request.labels.len()),
-        ConsumeHand | Ante => {}
+        // Picks as many cards as there are turns mod 3; the app decides
+        // whether that is allowed.
+        ConsumeHand => {
+            for &card in list.iter().take(turn % 3) {
+                table.toggle_card(card);
+            }
+        }
+        Ante => {}
         Good => {
             let mut distinct = list.clone();
             distinct.dedup();
@@ -288,7 +303,6 @@ fn bot_game(config: GameConfig) -> BotReport {
 
 #[test]
 fn games_can_be_played_by_clicking() {
-    use ChoiceKind::*;
     let mut totals = std::collections::BTreeMap::<String, usize>::new();
     let mut games = 0;
 
@@ -306,13 +320,10 @@ fn games_can_be_played_by_clicking() {
             let report = bot_game(config);
             assert!(report.finished, "game did not finish: {report:?}");
 
-            // Picking goods or hand cards blindly can be wrong; everything
-            // else the bot does should always be accepted.
+            // The app only lets an answer through when the engine will
+            // accept it, so nothing is ever rejected.
             for (kind, reason) in &report.rejected {
-                assert!(
-                    matches!(kind, Good | ConsumeHand),
-                    "{kind:?} answer rejected ({reason}) in {num_players}p exp {expansion} seed {seed}"
-                );
+                panic!("{kind:?} answer rejected ({reason}) in {num_players}p exp {expansion} seed {seed}");
             }
             for (kind, count) in report.answered {
                 *totals.entry(kind).or_default() += count;
@@ -556,15 +567,17 @@ fn autosave_round_trip() {
         advanced: true,
         goals_disabled: false,
         takeovers_disabled: false,
-        human_name: "You".into(),
+        human_name: "Player".into(),
         logs: vec![vec![2, 0, 2, 1, 2, 0], vec![]],
     };
-    crate::storage::write_autosave(&save);
-    assert_eq!(crate::storage::take_autosave(), Some(save.clone()));
+    let mut meta = crate::stats::GameMeta::new(crate::stats::Source::New);
+    meta.undos = 3;
+    crate::storage::write_autosave(&save, &meta);
+    assert_eq!(crate::storage::take_autosave(), Some((save.clone(), Some(meta.clone()))));
     // Taking it removes it, until the next decision writes it again.
     assert!(crate::storage::take_autosave().is_none());
 
-    crate::storage::write_autosave(&save);
+    crate::storage::write_autosave(&save, &meta);
     crate::storage::clear_autosave();
     assert!(crate::storage::take_autosave().is_none());
 
@@ -574,4 +587,169 @@ fn autosave_round_trip() {
 
     std::env::remove_var("RFTG_AUTOSAVE");
     let _ = std::fs::remove_dir_all(path);
+}
+
+/// Not a test of anything: with `RFTG_DUMP_DIR` set, writes the board at a
+/// few interesting moments as HTML fragments, for looking at the layout in
+/// a browser.
+#[test]
+fn dump_boards_for_inspection() {
+    let Ok(dir) = std::env::var("RFTG_DUMP_DIR") else { return };
+    type Wanted = Box<dyn Fn(&ChoiceRequest) -> bool>;
+    let mut wanted: Vec<(&str, Wanted)> = vec![
+        ("action", Box::new(|r| r.kind == ChoiceKind::Action && r.state.round >= 2)),
+        ("payment", Box::new(|r| r.kind == ChoiceKind::Payment && r.state.round >= 4)),
+        ("consume", Box::new(|r| r.kind == ChoiceKind::Consume && r.labels.len() >= 3)),
+        ("discard", Box::new(|r| r.kind == ChoiceKind::Discard && r.state.round >= 3)),
+
+        ("late", Box::new(|r| r.kind == ChoiceKind::Action && r.state.players.iter().any(|p| p.tableau.len() >= 10))),
+    ];
+    let config = GameConfig { seed: Some(8), human_name: "Player".into(), ..GameConfig::default() };
+    let last = play(config, |table| {
+        let request = table.pending.as_ref().unwrap();
+        if let Some(i) = wanted.iter().position(|(_, want)| want(request)) {
+            let (name, _) = wanted.remove(i);
+            let mut shown = table.clone();
+            // Show some picks, as if part-way through deciding.
+            for &card in request.list.iter().take(2) {
+                shown.toggle_card(card);
+            }
+            shown.toggle_option(2);
+            std::fs::write(format!("{dir}/{name}.html"), render(&shown)).unwrap();
+        }
+    });
+    std::fs::write(format!("{dir}/over.html"), render(&last)).unwrap();
+
+    // Exploring: keep looking until the player discards from a big draw
+    // while holding other cards.
+    let mut found = false;
+    for seed in 1..40 {
+        if found {
+            break;
+        }
+        let config = GameConfig { seed: Some(seed), human_name: "Player".into(), ..GameConfig::default() };
+        play(config, |table| {
+            let request = table.pending.as_ref().unwrap();
+            if !found
+                && request.kind == ChoiceKind::Discard
+                && request.list.len() >= 5
+                && request.state.hand.len() >= request.list.len() + 3
+            {
+                found = true;
+                let mut shown = table.clone();
+                for &card in request.list.iter().take(3) {
+                    shown.toggle_card(card);
+                }
+                std::fs::write(format!("{dir}/explore.html"), render(&shown)).unwrap();
+            }
+        });
+    }
+
+    let four = GameConfig { seed: Some(9), num_players: 4, expansion: 1, human_name: "Player".into(), ..GameConfig::default() };
+    let mut done = false;
+    play(four, |table| {
+        let request = table.pending.as_ref().unwrap();
+        if !done && request.state.round >= 5 && request.kind == ChoiceKind::Action {
+            done = true;
+            std::fs::write(format!("{dir}/four.html"), render(table)).unwrap();
+        }
+    });
+}
+
+/// A whole game ends up as a complete record: every round with everyone's
+/// actions, final tableaus, and scores that add up.
+#[test]
+fn finished_game_is_recorded() {
+    use crate::stats::{GameRecord, Outcome, Summary};
+
+    let mut table = play(GameConfig { seed: Some(11), ..GameConfig::default() }, |_| {});
+    assert_eq!(table.status, Status::Finished);
+    // As main.rs counts them.
+    table.meta.ai_decisions = 1;
+
+    let record = GameRecord::build(&table, 1_700_000_000).expect("record");
+    assert_ne!(record.outcome, Outcome::Abandoned);
+    assert_eq!(record.players.len(), 2);
+    assert_eq!(record.players.iter().filter(|p| p.is_you).count(), 1);
+    assert_eq!(record.players.iter().filter(|p| p.winner).count(), 1);
+    assert_eq!(record.round_log.len() as i32, record.rounds);
+    for round in &record.round_log {
+        for p in &round.players {
+            assert_eq!(p.actions.len(), 2, "advanced game: two actions in round {}", round.round);
+        }
+    }
+    for (seat, p) in record.players.iter().enumerate() {
+        assert_eq!(p.score, p.vp_chips + p.card_vp + p.bonus_vp + p.prestige);
+        assert!(p.start_world.is_some());
+        assert!(!p.tableau.is_empty());
+        // The last round ends with the final score.
+        assert_eq!(record.round_log.last().unwrap().players[seat].score, p.score);
+    }
+    // The save replays the whole game.
+    let save = SavedGame::from_text(&record.save).expect("save parses");
+    assert_eq!(Some(save), table.final_save);
+
+    let summary = Summary::compute(std::slice::from_ref(&record));
+    assert_eq!(summary.games, 1);
+    assert!(!summary.actions.is_empty());
+
+    // The history file: recording the same game again does not add it twice.
+    let path = std::env::temp_dir().join(format!("rftg-history-test-{}.jsonl", std::process::id()));
+    std::env::set_var("RFTG_HISTORY", &path);
+    let mut history = Vec::new();
+    assert!(crate::storage::record_game(&mut history, record.clone()));
+    assert!(!crate::storage::record_game(&mut history, record.clone()));
+    let mut abandoned = record.clone();
+    abandoned.outcome = Outcome::Abandoned;
+    assert!(!crate::storage::record_game(&mut history, abandoned));
+    assert_eq!(crate::storage::load_history(), vec![record.clone()]);
+
+    // And the statistics screen renders it.
+    let html = render_stats(history);
+    assert!(html.contains("Score by game"), "{html}");
+    assert!(html.contains(&record.players[0].start_world.clone().unwrap()));
+
+    std::env::remove_var("RFTG_HISTORY");
+    let _ = std::fs::remove_file(path);
+}
+
+fn render_stats(history: Vec<crate::stats::GameRecord>) -> String {
+    thread_local! {
+        static HISTORY: RefCell<Vec<crate::stats::GameRecord>> = const { RefCell::new(Vec::new()) };
+    }
+    fn harness() -> Element {
+        let history = use_signal(|| HISTORY.with(|h| h.take()));
+        rsx! {
+            crate::stats_view::StatsView {
+                history,
+                open: Callback::new(|_| {}),
+            }
+        }
+    }
+    HISTORY.with(|h| *h.borrow_mut() = history);
+    let mut dom = VirtualDom::new(harness);
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+/// Not a test of anything: with `RFTG_DUMP_DIR` set, plays a few games and
+/// writes the statistics screen as HTML, for looking at it in a browser.
+#[test]
+fn dump_stats_for_inspection() {
+    let Ok(dir) = std::env::var("RFTG_DUMP_DIR") else { return };
+    let records: Vec<_> = (1..=6)
+        .map(|seed| {
+            let table = play(GameConfig { seed: Some(seed), ..GameConfig::default() }, |_| {});
+            let mut record = crate::stats::GameRecord::build(&table, 1_763_000_000 + seed as u64 * 90_000).unwrap();
+            record.id = format!("g{seed}");
+            record
+        })
+        .collect();
+    let html = render_stats(records);
+    let css = include_str!("../assets/style.css");
+    std::fs::write(
+        std::path::Path::new(&dir).join("stats.html"),
+        format!("<html><head><meta charset=utf-8><style>{css} body{{overflow:auto}}</style></head><body><div class=app style='height:auto'>{html}</div></body></html>"),
+    )
+    .unwrap();
 }

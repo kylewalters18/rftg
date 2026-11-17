@@ -7,6 +7,8 @@
 
 mod images;
 mod model;
+mod stats;
+mod stats_view;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -28,7 +30,9 @@ use rftg_engine::{
 };
 
 use images::ImageBundle;
-use model::Table;
+use model::{Status, Table};
+use stats::{GameMeta, GameRecord, Source};
+use stats_view::StatsView;
 use view::{Board, Controls};
 
 const CSS: &str = include_str!("../assets/style.css");
@@ -77,8 +81,9 @@ enum Begin {
     /// Deal a new game with the options chosen in the top bar.
     New,
     /// Continue from a save.  `same_game` is an undo or redo within the game
-    /// on screen, as opposed to loading a different one.
-    Resume { save: SavedGame, same_game: bool },
+    /// on screen, as opposed to loading a different one, which takes its
+    /// statistics from `meta` (or counts as loaded from a file).
+    Resume { save: SavedGame, same_game: bool, meta: Option<GameMeta> },
 }
 
 /// Let the AI answer the pending decision, if there is one.
@@ -89,7 +94,25 @@ fn step(mut table: Signal<Table>, session: Signal<Option<GameHandle>>) {
     if let Some(game) = session.peek().as_ref() {
         game.reply(Reply::AskAi);
     }
-    table.write().answered();
+    let mut t = table.write();
+    t.note_decision(true);
+    t.answered();
+}
+
+/// Add the game on `table` to the history (finished, or abandoned if it is
+/// still going and the player has taken part in it).
+fn record(table: &Table, mut history: Signal<Vec<GameRecord>>) {
+    let worth_it = match table.status {
+        Status::Finished => true,
+        Status::Playing => table.meta.has_played(),
+        _ => false,
+    };
+    if !worth_it || table.meta.id.is_empty() {
+        return;
+    }
+    if let Some(game) = GameRecord::build(table, stats::now_secs()) {
+        storage::record_game(&mut history.write(), game);
+    }
 }
 
 #[component]
@@ -106,6 +129,9 @@ fn App() -> Element {
     let mut expansion = use_signal(|| 0u8);
     let mut advanced = use_signal(|| true);
 
+    let history = use_signal(storage::load_history);
+    let mut show_stats = use_signal(|| false);
+
     // Engine events arrive here from a forwarding thread (see `begin`).
     let events = use_coroutine(move |mut rx: UnboundedReceiver<(u64, Event)>| async move {
         while let Some((game, event)) = rx.next().await {
@@ -119,11 +145,13 @@ fn App() -> Element {
             // Keep the game in progress on disk, so it survives closing
             // the window; a finished game has nothing left to resume.
             if is_choice {
-                if let Some(save) = table.peek().current_save() {
-                    storage::write_autosave(&save);
+                let t = table.peek();
+                if let Some(save) = t.current_save() {
+                    storage::write_autosave(&save, &t.meta);
                 }
             } else if is_end {
                 storage::clear_autosave();
+                record(&table.peek(), history);
             }
 
             if is_choice && *auto.peek() {
@@ -141,6 +169,10 @@ fn App() -> Element {
     });
 
     let mut begin = move |how: Begin| {
+        // Leaving a game unfinished for another one gives it up.
+        if !matches!(how, Begin::Resume { same_game: true, .. }) {
+            record(&table.peek(), history);
+        }
         if let Some(old) = session.write().take() {
             old.quit();
         }
@@ -153,19 +185,22 @@ fn App() -> Element {
                     num_players: players(),
                     expansion: expansion(),
                     advanced: advanced() && players() == 2,
-                    human_name: "You".to_string(),
+                    // The engine writes names into its log lines ("X discards
+                    // ..."), so this has to read well in the third person.
+                    human_name: "Player".to_string(),
                     ..GameConfig::default()
                 };
                 (start_game(config, default_data_dir()), Table::new_game())
             }
-            Begin::Resume { save, same_game } => {
+            Begin::Resume { save, same_game, meta } => {
+                let mut fresh = table.peek().resuming(same_game);
                 if !same_game {
                     // Show the loaded game's options in the top bar.
                     players.set(save.num_players);
                     expansion.set(save.expansion);
                     advanced.set(save.advanced);
+                    fresh.meta = meta.unwrap_or_else(|| GameMeta::new(Source::Loaded));
                 }
-                let fresh = table.peek().resuming(same_game);
                 (resume_game(save, default_data_dir()), fresh)
             }
         };
@@ -196,17 +231,25 @@ fn App() -> Element {
     use_hook(|| {
         spawn(async move {
             match storage::take_autosave() {
-                Some(save) => begin(Begin::Resume { save, same_game: false }),
+                Some((save, meta)) => begin(Begin::Resume { save, same_game: false, meta }),
                 None => begin(Begin::New),
             }
         });
     });
 
     // Undo, redo and loading all hand the seat back to the player.
-    let mut go_to = move |save: Option<SavedGame>| {
+    let mut go_to = move |save: Option<SavedGame>, redo: bool| {
         if let Some(save) = save {
             auto.set(false);
-            begin(Begin::Resume { save, same_game: true });
+            {
+                let mut t = table.write();
+                if redo {
+                    t.meta.redos += 1;
+                } else {
+                    t.meta.undos += 1;
+                }
+            }
+            begin(Begin::Resume { save, same_game: true, meta: None });
         }
     };
 
@@ -236,7 +279,8 @@ fn App() -> Element {
             match loaded {
                 Ok(save) => {
                     auto.set(false);
-                    begin(Begin::Resume { save, same_game: false });
+                    show_stats.set(false);
+                    begin(Begin::Resume { save, same_game: false, meta: None });
                 }
                 Err(err) => table.write().error = Some(format!("Could not load that file: {err}")),
             }
@@ -245,6 +289,7 @@ fn App() -> Element {
 
     let controls = Controls {
         card: use_callback(move |index| table.write().toggle_card(index)),
+        others: use_callback(move |index| table.write().select_others(index)),
         option: use_callback(move |option| table.write().toggle_option(option)),
         confirm: use_callback(move |()| {
             let answer = table.peek().answer();
@@ -252,7 +297,9 @@ fn App() -> Element {
                 if let Some(game) = session.peek().as_ref() {
                     game.reply(Reply::Answer(answer));
                 }
-                table.write().answered();
+                let mut t = table.write();
+                t.note_decision(false);
+                t.answered();
             }
         }),
         ai: use_callback(move |()| step(table, session)),
@@ -271,35 +318,26 @@ fn App() -> Element {
             header { class: "topbar",
                 h1 { class: "brand", "Race for the Galaxy" }
 
-                if let Some(state) = &t.state {
-                    div { class: "stats",
-                        span { class: "stat", "Round " b { "{state.round}" } }
-                        span { class: "stat", b { "{state.vp_pool}" } " VP left" }
-                        span { class: "stat", b { "{state.deck_size}" } " in deck" }
-                        span { class: "stat", b { "{state.discard_size}" } " discarded" }
-                    }
-                }
-
                 div { class: "controls",
                     button {
                         class: "btn",
                         disabled: undo.is_none(),
                         title: "Take back your last decision",
-                        onclick: move |_| go_to(table.peek().undo_target()),
+                        onclick: move |_| go_to(table.peek().undo_target(), false),
                         "Undo"
                     }
                     button {
                         class: "btn",
                         disabled: round.is_none(),
                         title: "Go back to choosing actions for this round",
-                        onclick: move |_| go_to(table.peek().round_target()),
+                        onclick: move |_| go_to(table.peek().round_target(), false),
                         "Undo round"
                     }
                     button {
                         class: "btn",
                         disabled: redo.is_none(),
                         title: "Redo the decision you took back",
-                        onclick: move |_| go_to(table.peek().redo_target()),
+                        onclick: move |_| go_to(table.peek().redo_target(), true),
                         "Redo"
                     }
 
@@ -365,7 +403,10 @@ fn App() -> Element {
                     }
                     button {
                         class: "btn",
-                        onclick: move |_| begin(Begin::New),
+                        onclick: move |_| {
+                            show_stats.set(false);
+                            begin(Begin::New);
+                        },
                         "New game"
                     }
 
@@ -373,10 +414,33 @@ fn App() -> Element {
 
                     button { class: "btn", disabled: !can_save, onclick: save_to_file, "Save" }
                     button { class: "btn", onclick: load_from_file, "Load" }
+
+                    span { class: "divider" }
+
+                    button {
+                        class: if show_stats() { "btn primary" } else { "btn" },
+                        title: "Statistics over all the games you have played",
+                        onclick: move |_| show_stats.toggle(),
+                        if show_stats() { "Back to game" } else { "Stats" }
+                    }
                 }
             }
 
-            Board { table, controls }
+            if show_stats() {
+                StatsView {
+                    history,
+                    open: move |text: String| match SavedGame::from_text(&text) {
+                        Ok(save) => {
+                            auto.set(false);
+                            show_stats.set(false);
+                            begin(Begin::Resume { save, same_game: false, meta: None });
+                        }
+                        Err(err) => table.write().error = Some(format!("Could not open that game: {err}")),
+                    },
+                }
+            } else {
+                Board { table, controls }
+            }
         }
     }
 }

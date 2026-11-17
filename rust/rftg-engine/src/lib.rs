@@ -618,6 +618,7 @@ unsafe extern "C" fn human_make_choice(
         args,
         labels: Vec::new(),
         min_hand_cards: None,
+        legal: Legal::Unknown,
         save: saved_game(&*g, who as usize),
         state: snapshot::take(&*g, who as usize, &referenced),
     };
@@ -626,6 +627,7 @@ unsafe extern "C" fn human_make_choice(
         ChoiceKind::Payment => request.min_hand_cards = validate::min_hand_cards(g, who, &request),
         _ => {}
     }
+    request.legal = validate::legal(g, who, &request);
 
     let abort = |g: *mut ffi::game| {
         with_ctx(|ctx| ctx.aborted = true);

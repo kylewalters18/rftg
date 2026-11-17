@@ -161,11 +161,50 @@ pub struct ChoiceRequest {
     /// For `Payment`: the fewest cards from `list` that pay for the card
     /// when no tableau powers are used (`None` if cards alone cannot pay).
     pub min_hand_cards: Option<usize>,
+    /// Which answers the engine would accept, worked out ahead of time so a
+    /// frontend can refuse to submit anything else.
+    pub legal: Legal,
     /// The game up to (not including) this decision.  Resuming from it
     /// brings the engine back to exactly this request.
     pub save: SavedGame,
     /// Game state at the moment of the choice, from the human's point of view.
     pub state: Snapshot,
+}
+
+/// The answers to a [`ChoiceRequest`] that the engine accepts, for the kinds
+/// where that depends on more than counting picks.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Legal {
+    /// Not worked out; the engine checks the answer when it arrives.
+    #[default]
+    Unknown,
+    /// `Payment`: entry `mask` lists the numbers of hand cards that pay when
+    /// the powers `special[i]` with bit `i` of `mask` set are used.
+    /// `ConsumeHand`: a single entry with the numbers of cards allowed.
+    /// (Hand cards are interchangeable for both.)
+    Counts(Vec<Vec<usize>>),
+    /// `Good`: every acceptable set of worlds, each listed in `list` order
+    /// without repeats.
+    Sets(Vec<Vec<i32>>),
+}
+
+impl Legal {
+    /// Whether `count` hand cards together with the powers in `mask` are
+    /// accepted (`true` when unknown).
+    pub fn count_ok(&self, mask: usize, count: usize) -> bool {
+        match self {
+            Legal::Counts(by_mask) => by_mask.get(mask).is_some_and(|c| c.contains(&count)),
+            _ => true,
+        }
+    }
+
+    /// The accepted card counts for the powers in `mask`, if known.
+    pub fn counts(&self, mask: usize) -> Option<&[usize]> {
+        match self {
+            Legal::Counts(by_mask) => by_mask.get(mask).map(Vec::as_slice),
+            _ => None,
+        }
+    }
 }
 
 /// A frontend's answer to a [`ChoiceRequest`].
@@ -286,6 +325,10 @@ pub struct PlayerView {
     pub is_ai: bool,
     /// VP chips collected so far.
     pub vp_chips: i32,
+    /// Score if the game ended now: chips, cards and bonuses.
+    pub total_vp: i32,
+    /// Military strength that applies to every world.
+    pub military: i32,
     pub prestige: i32,
     pub hand_size: i32,
     /// Actions chosen this round (`ACT_*`), `-1` when not chosen/known.
@@ -303,6 +346,11 @@ pub struct Snapshot {
     pub expansion: i32,
     pub advanced: bool,
     pub vp_pool: i32,
+    /// Which phases happen this round, indexed by `ACT_*` (10 entries).
+    /// Both Explore actions count as entry 1 and both Consume ones as 7.
+    pub phases: Vec<bool>,
+    /// The `ACT_*` phase being played, or negative between phases.
+    pub current_phase: i32,
     pub deck_size: i32,
     pub discard_size: i32,
     pub players: Vec<PlayerView>,

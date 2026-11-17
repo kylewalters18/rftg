@@ -3727,6 +3727,8 @@ dependencies = [
  "futures-util",
  "rfd",
  "rftg-engine",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

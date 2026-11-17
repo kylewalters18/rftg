@@ -8,7 +8,7 @@ use std::os::raw::c_int;
 use std::ptr::addr_of_mut;
 
 use crate::ffi;
-use crate::types::{Answer, ChoiceKind, ChoiceRequest};
+use crate::types::{Answer, ChoiceKind, ChoiceRequest, Legal};
 
 fn all_from(chosen: &[i32], offered: &[i32], what: &str) -> Result<(), String> {
     for (i, c) in chosen.iter().enumerate() {
@@ -67,6 +67,107 @@ pub(crate) unsafe fn min_hand_cards(g: *mut ffi::game, who: c_int, req: &ChoiceR
             req.args[2],
         ) != 0
     })
+}
+
+/// Most tableau powers a payment can be tried with; past that the answer is
+/// only checked when it arrives.
+const MAX_PAYMENT_POWERS: usize = 6;
+
+/// Most distinct worlds a goods choice is tried with.
+const MAX_GOOD_WORLDS: usize = 12;
+
+/// Work out ahead of time which answers [`check`] would accept, for the
+/// kinds where a frontend cannot tell by counting.
+pub(crate) unsafe fn legal(g: *mut ffi::game, who: c_int, req: &ChoiceRequest) -> Legal {
+    match req.kind {
+        ChoiceKind::Payment if req.special.len() <= MAX_PAYMENT_POWERS => {
+            let by_mask = (0..1usize << req.special.len())
+                .map(|mask| {
+                    let powers: Vec<c_int> = (0..req.special.len())
+                        .filter(|i| mask & (1 << i) != 0)
+                        .map(|i| req.special[i])
+                        .collect();
+                    (0..=req.list.len())
+                        .filter(|&count| {
+                            let mut list: Vec<c_int> = req.list[..count].to_vec();
+                            let mut special = powers.clone();
+                            let mut sim = simulation(g);
+                            ffi::payment_callback(
+                                &mut *sim,
+                                who,
+                                req.args[0],
+                                list.as_mut_ptr(),
+                                count as c_int,
+                                special.as_mut_ptr(),
+                                special.len() as c_int,
+                                req.args[1],
+                                req.args[2],
+                            ) != 0
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            Legal::Counts(by_mask)
+        }
+
+        ChoiceKind::ConsumeHand => {
+            let counts = (0..=req.list.len())
+                .filter(|&count| {
+                    let mut list: Vec<c_int> = req.list[..count].to_vec();
+                    let mut sim = simulation(g);
+                    ffi::consume_hand_chosen(
+                        &mut *sim,
+                        who,
+                        req.args[0],
+                        req.args[1],
+                        list.as_mut_ptr(),
+                        count as c_int,
+                    ) != 0
+                })
+                .collect();
+            Legal::Counts(vec![counts])
+        }
+
+        ChoiceKind::Good if req.special.len() >= 2 => {
+            let mut worlds: Vec<i32> = Vec::new();
+            for &c in &req.list {
+                if !worlds.contains(&c) {
+                    worlds.push(c);
+                }
+            }
+            if worlds.len() > MAX_GOOD_WORLDS {
+                return Legal::Unknown;
+            }
+            let sets = (0..1usize << worlds.len())
+                .map(|mask| {
+                    (0..worlds.len())
+                        .filter(|i| mask & (1 << i) != 0)
+                        .map(|i| worlds[i])
+                        .collect::<Vec<i32>>()
+                })
+                .filter(|set| {
+                    // `goods_legal` may append repeats of a world with
+                    // several goods, so leave room.
+                    let mut list: Vec<c_int> = set.clone();
+                    list.resize(set.len() + req.args[0].max(0) as usize + 8, 0);
+                    let mut num = set.len() as c_int;
+                    ffi::goods_legal(
+                        g,
+                        who,
+                        req.special[0],
+                        req.special[1],
+                        req.args[0],
+                        req.args[1],
+                        list.as_mut_ptr(),
+                        &mut num,
+                    ) != 0
+                })
+                .collect();
+            Legal::Sets(sets)
+        }
+
+        _ => Legal::Unknown,
+    }
 }
 
 pub(crate) unsafe fn check(
@@ -215,6 +316,8 @@ pub(crate) unsafe fn check(
                 }
             }
             let mut num = list.len() as c_int;
+            // `goods_legal` may append repeats of a world with several goods.
+            list.resize(list.len() + req.args[0].max(0) as usize + 8, 0);
             let ok = ffi::goods_legal(
                 g,
                 who,

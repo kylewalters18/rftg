@@ -57,6 +57,11 @@ pub(crate) unsafe fn player_area(g: &ffi::game, who: usize, place: u32) -> Vec<i
 pub(crate) unsafe fn take(g: &ffi::game, human: usize, referenced: &[i32]) -> Snapshot {
     let num_players = g.num_players as usize;
 
+    // Scoring writes its results into the game, so do it on a scratch copy.
+    let mut scored = Box::new(*g);
+    scored.simulation = 1;
+    ffi::score_game(&mut *scored);
+
     let mut players = Vec::with_capacity(num_players);
     for who in 0..num_players {
         let p = &g.p[who];
@@ -66,6 +71,8 @@ pub(crate) unsafe fn take(g: &ffi::game, human: usize, referenced: &[i32]) -> Sn
             name: c_string(p.name),
             is_ai: p.ai != 0,
             vp_chips: p.vp as i32,
+            total_vp: scored.p[who].end_vp as i32,
+            military: ffi::total_military(&mut *scored, who as i32),
             prestige: p.prestige as i32,
             hand_size: player_area(g, who, ffi::WHERE_HAND).len() as i32,
             actions: [p.action[0], p.action[1]],
@@ -73,8 +80,11 @@ pub(crate) unsafe fn take(g: &ffi::game, human: usize, referenced: &[i32]) -> Sn
         });
     }
 
+    // The engine puts new cards at the head of the list and otherwise keeps
+    // its order, so reversed it is the order the cards arrived in.
     let hand: Vec<CardView> = player_area(g, human, ffi::WHERE_HAND)
         .into_iter()
+        .rev()
         .filter_map(|x| card_view(g, x))
         .collect();
 
@@ -91,6 +101,8 @@ pub(crate) unsafe fn take(g: &ffi::game, human: usize, referenced: &[i32]) -> Sn
         expansion: g.expanded as i32,
         advanced: g.advanced != 0,
         vp_pool: g.vp_pool as i32,
+        phases: g.action_selected.iter().map(|&on| on != 0).collect(),
+        current_phase: g.cur_action as i32,
         deck_size: count_where(ffi::WHERE_DECK),
         discard_size: count_where(ffi::WHERE_DISCARD),
         players,

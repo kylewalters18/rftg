@@ -34,7 +34,7 @@ fn main() {
         .allowlist_function(
             "read_cards|init_game|begin_game|game_round|score_game|declare_winner|\
              simple_rand|action_legal|action_legal_adv|payment_callback|goods_legal|\
-             consume_hand_chosen|count_player_area|devel_cost",
+             consume_hand_chosen|count_player_area|devel_cost|total_military",
         )
         .derive_copy(true)
         .layout_tests(false)

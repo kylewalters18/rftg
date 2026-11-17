@@ -2,9 +2,13 @@
 //!
 //! Nothing here depends on Dioxus, so it can be tested on its own.
 
+use std::time::Instant;
+
 use rftg_engine::{
-    action_name, Answer, ChoiceKind, ChoiceRequest, Event, PlayerResult, SavedGame, Snapshot,
+    action_name, Answer, ChoiceKind, ChoiceRequest, Event, Legal, PlayerResult, SavedGame, Snapshot,
 };
+
+use crate::stats::{GameMeta, RoundTracker, Source};
 
 /// Keep the log from growing without bound over many games.
 const MAX_LOG_LINES: usize = 2000;
@@ -88,6 +92,12 @@ pub struct Table {
     /// The engine is replaying recorded decisions (after an undo or a load)
     /// and has not caught up yet.
     pub rewinding: bool,
+    /// Actions and scores round by round, for the statistics.
+    pub rounds: RoundTracker,
+    /// How the player has gone about this game, for the statistics.
+    pub meta: GameMeta,
+    /// When the pending decision was asked for.
+    pub(crate) asked_at: Option<Instant>,
 }
 
 impl Default for Table {
@@ -105,6 +115,9 @@ impl Default for Table {
             timeline: Timeline::default(),
             final_save: None,
             rewinding: false,
+            rounds: RoundTracker::default(),
+            meta: GameMeta::default(),
+            asked_at: None,
         }
     }
 }
@@ -112,7 +125,7 @@ impl Default for Table {
 impl Table {
     /// A table waiting for the first events of a new game.
     pub fn new_game() -> Self {
-        Table { status: Status::Playing, ..Table::default() }
+        Table { status: Status::Playing, meta: GameMeta::new(Source::New), ..Table::default() }
     }
 
     /// A table for a game that is being resumed from a save.  With
@@ -124,6 +137,7 @@ impl Table {
             table.timeline = self.timeline.clone();
             table.state = self.state.clone();
             table.choice_seq = self.choice_seq;
+            table.meta = self.meta.clone();
         }
         table
     }
@@ -191,11 +205,14 @@ impl Table {
             // While replaying after an undo, keep showing the old position
             // rather than flickering through the whole game again.
             Event::State(state) => {
+                self.rounds.observe(&state, false);
                 if !self.rewinding {
                     self.state = Some(*state);
                 }
             }
             Event::Choice(request) => {
+                self.rounds.observe(&request.state, false);
+                self.asked_at = Some(Instant::now());
                 self.state = Some(request.state.clone());
                 self.timeline.arrive(&request);
                 self.rewinding = false;
@@ -214,6 +231,7 @@ impl Table {
                 self.error = Some(reason);
             }
             Event::GameOver { results, state, save } => {
+                self.rounds.observe(&state, true);
                 self.final_save = Some(*save);
                 self.rewinding = false;
                 self.state = Some(*state);
@@ -229,6 +247,21 @@ impl Table {
         }
     }
 
+    /// Count the pending decision as made by the player (`by_ai` false) or
+    /// handed to the AI.  Call before [`Table::answered`].
+    pub fn note_decision(&mut self, by_ai: bool) {
+        let Some(request) = &self.pending else { return };
+        if by_ai {
+            self.meta.ai_decisions += 1;
+        } else {
+            *self.meta.decisions.entry(format!("{:?}", request.kind)).or_default() += 1;
+            if let Some(asked) = self.asked_at {
+                self.meta.think_ms += asked.elapsed().as_millis() as u64;
+            }
+        }
+        self.asked_at = None;
+    }
+
     /// The pending choice has been answered; the engine is running again.
     pub fn answered(&mut self) {
         self.submitted = self.pending.take();
@@ -239,6 +272,15 @@ impl Table {
     pub fn toggle_card(&mut self, index: i32) {
         if let Some(request) = &self.pending {
             self.draft.toggle_card(request, index);
+            self.error = None;
+        }
+    }
+
+    /// Right-click on a card: pick every other card in its group instead
+    /// (or clear them if they already are).
+    pub fn select_others(&mut self, index: i32) {
+        if let Some(request) = &self.pending {
+            self.draft.select_others(request, index);
             self.error = None;
         }
     }
@@ -351,7 +393,7 @@ pub struct ChoiceOption {
 }
 
 /// Actions offered by an `Action` choice, as `ACT_*` numbers.
-fn offered_actions(req: &ChoiceRequest) -> Vec<i32> {
+pub fn offered_actions(req: &ChoiceRequest) -> Vec<i32> {
     // Second Develop/Settle (4 and 6) exist only in the advanced game.
     // Search (0) and prestige actions are not offered yet.
     (1..=9)
@@ -389,11 +431,12 @@ pub fn selectable_cards(req: &ChoiceRequest) -> Vec<i32> {
     if !is_interactive(req) {
         return Vec::new();
     }
-    match req.kind {
+    let cards: Vec<i32> = match req.kind {
         Start | Payment => req.list.iter().chain(&req.special).copied().collect(),
         Discard | Place | Trade | Windfall | ConsumeHand | Good | Ante | Keep => req.list.clone(),
         _ => Vec::new(),
-    }
+    };
+    cards.into_iter().filter(|&c| could_be_legal(req, c)).collect()
 }
 
 /// The player's picks for the pending decision.
@@ -423,6 +466,36 @@ fn toggle<T: PartialEq + Copy>(picks: &mut Vec<T>, item: T, limit: usize, same_g
 }
 
 impl Draft {
+    /// The original client's right-click: unpick this card and pick all the
+    /// other selectable cards of its group (hand cards, or cards on the
+    /// table), so "discard everything but this one" is a single click.  If
+    /// they were all picked already, unpick them instead.
+    ///
+    /// Only for decisions that pick several cards at once; for the others
+    /// it is an ordinary click.
+    pub fn select_others(&mut self, req: &ChoiceRequest, index: i32) {
+        use ChoiceKind::*;
+        let selectable = selectable_cards(req);
+        if !selectable.contains(&index) {
+            return;
+        }
+        if !matches!(req.kind, Discard | ConsumeHand | Payment | Good) {
+            return self.toggle_card(req, index);
+        }
+
+        let in_list = req.list.contains(&index);
+        let others: Vec<i32> = selectable
+            .into_iter()
+            .filter(|&c| c != index && req.list.contains(&c) == in_list)
+            .collect();
+        let all_picked = others.iter().all(|c| self.cards.contains(c));
+
+        self.cards.retain(|&c| c != index && !others.contains(&c));
+        if !all_picked {
+            self.cards.extend(others);
+        }
+    }
+
     pub fn toggle_card(&mut self, req: &ChoiceRequest, index: i32) {
         use ChoiceKind::*;
         if !selectable_cards(req).contains(&index) {
@@ -446,6 +519,57 @@ impl Draft {
         }
         let limit = if req.kind == ChoiceKind::Action && req.state.advanced { 2 } else { 1 };
         toggle(&mut self.options, option, limit, |_| true);
+    }
+}
+
+/// Bit `i` set for each picked power `special[i]`.
+fn power_mask(req: &ChoiceRequest, powers: &[i32]) -> usize {
+    req.special
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| powers.contains(p))
+        .fold(0, |mask, (i, _)| mask | 1 << i)
+}
+
+/// The worlds of a `Good` choice, each once, in the order offered.
+fn good_worlds(req: &ChoiceRequest) -> Vec<i32> {
+    let mut worlds = Vec::new();
+    for &c in &req.list {
+        if !worlds.contains(&c) {
+            worlds.push(c);
+        }
+    }
+    worlds
+}
+
+/// What to say when `have` cards are picked but only `counts` are allowed.
+fn wrong_count(counts: &[usize], have: usize, none: &str) -> String {
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    if counts.is_empty() {
+        return none.to_string();
+    }
+    if counts[0] > have {
+        let n = counts[0] - have;
+        return format!("Pick {n} more card{}", plural(n));
+    }
+    let list: Vec<String> = counts.iter().map(|c| c.to_string()).collect();
+    let last = *counts.last().unwrap_or(&0);
+    format!("Pick exactly {} card{}", list.join(" or "), plural(last))
+}
+
+/// Whether a selectable card can be part of some answer the engine accepts.
+fn could_be_legal(req: &ChoiceRequest, index: i32) -> bool {
+    match (&req.kind, &req.legal) {
+        (ChoiceKind::Payment, Legal::Counts(by_mask)) => match req.special.iter().position(|&p| p == index) {
+            Some(i) => by_mask.iter().enumerate().any(|(mask, counts)| mask & 1 << i != 0 && !counts.is_empty()),
+            // A hand card helps if some way to pay uses at least one.
+            None => by_mask.iter().any(|counts| counts.iter().any(|&c| c > 0)),
+        },
+        (ChoiceKind::ConsumeHand, Legal::Counts(by_mask)) => {
+            by_mask.iter().any(|counts| counts.iter().any(|&c| c > 0))
+        }
+        (ChoiceKind::Good, Legal::Sets(sets)) => sets.iter().any(|set| set.contains(&index)),
+        _ => true,
     }
 }
 
@@ -500,10 +624,10 @@ pub fn build_answer(req: &ChoiceRequest, draft: &Draft) -> Result<Answer, String
         }
         Discard => {
             let count = req.args[0].max(0) as usize;
-            if cards.len() == count {
-                Ok(Answer::list(cards))
-            } else {
-                Err(format!("{} to discard", need(count - cards.len(), "card")))
+            match cards.len() {
+                n if n == count => Ok(Answer::list(cards)),
+                n if n < count => Err(format!("{} to discard", need(count - n, "card"))),
+                n => Err(format!("Discard only {count}; {} too many picked", n - count)),
             }
         }
         // No pick means passing.
@@ -512,9 +636,22 @@ pub fn build_answer(req: &ChoiceRequest, draft: &Draft) -> Result<Answer, String
             Some(&card) => Ok(Answer::rv(card)),
             None => Err("Pick a card to keep".into()),
         },
-        // The engine works out whether the payment is right.
-        Payment => Ok(Answer::list_special(cards, picked(&req.special))),
-        ConsumeHand => Ok(Answer::list(cards)),
+        Payment => {
+            let powers = picked(&req.special);
+            let mask = power_mask(req, &powers);
+            match req.legal.counts(mask) {
+                Some(counts) if !counts.contains(&cards.len()) => {
+                    Err(wrong_count(counts, cards.len(), "Those powers cannot pay for this card"))
+                }
+                _ => Ok(Answer::list_special(cards, powers)),
+            }
+        }
+        ConsumeHand => match req.legal.counts(0) {
+            Some(counts) if !counts.contains(&cards.len()) => {
+                Err(wrong_count(counts, cards.len(), "No cards can be consumed with this power"))
+            }
+            _ => Ok(Answer::list(cards)),
+        },
         Trade => match cards.len() {
             1 => Ok(Answer::list(cards)),
             _ => Err("Pick a good to trade".into()),
@@ -530,7 +667,14 @@ pub fn build_answer(req: &ChoiceRequest, draft: &Draft) -> Result<Answer, String
             } else if cards.len() > max {
                 Err(format!("Pick at most {max}"))
             } else {
-                Ok(Answer::list(cards))
+                // Offer the worlds in the order the engine listed them.
+                let cards = good_worlds(req).into_iter().filter(|c| cards.contains(c)).collect::<Vec<_>>();
+                match &req.legal {
+                    Legal::Sets(sets) if !sets.contains(&cards) => {
+                        Err("Those goods cannot be used with this power".into())
+                    }
+                    _ => Ok(Answer::list(cards)),
+                }
             }
         }
         Consume | Produce => match draft.options.first() {
@@ -598,5 +742,119 @@ pub fn hint(req: &ChoiceRequest) -> Option<String> {
         }),
         ChoiceKind::Start => Some("Start worlds are listed below your hand.".to_string()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rftg_engine::{GameConfig, SavedGame};
+
+    fn request(kind: ChoiceKind, list: Vec<i32>, special: Vec<i32>, args: [i32; 3]) -> ChoiceRequest {
+        let config = GameConfig::default();
+        ChoiceRequest {
+            kind,
+            list,
+            special,
+            args,
+            labels: Vec::new(),
+            min_hand_cards: None,
+            legal: Legal::Unknown,
+            save: SavedGame {
+                seed: 1,
+                num_players: config.num_players,
+                expansion: 0,
+                advanced: true,
+                goals_disabled: false,
+                takeovers_disabled: false,
+                human_name: "Player".into(),
+                logs: vec![vec![], vec![]],
+            },
+            state: Snapshot {
+                human: 0,
+                round: 1,
+                expansion: 0,
+                advanced: true,
+                vp_pool: 24,
+                phases: vec![false; 10],
+                current_phase: 1,
+                deck_size: 90,
+                discard_size: 0,
+                players: Vec::new(),
+                hand: Vec::new(),
+                extra: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn payment_needs_a_count_the_engine_accepts() {
+        let mut req = request(ChoiceKind::Payment, vec![1, 2, 3], vec![50], [10, 0, 0]);
+        // Two cards without the power, none or one with it.
+        req.legal = Legal::Counts(vec![vec![2], vec![0, 1]]);
+        let mut draft = Draft::default();
+        assert_eq!(build_answer(&req, &draft).err().as_deref(), Some("Pick 2 more cards"));
+        draft.toggle_card(&req, 1);
+        assert!(build_answer(&req, &draft).is_err());
+        draft.toggle_card(&req, 2);
+        assert!(build_answer(&req, &draft).is_ok());
+        draft.toggle_card(&req, 3);
+        assert_eq!(build_answer(&req, &draft).err().as_deref(), Some("Pick exactly 2 cards"));
+        draft.toggle_card(&req, 50);
+        assert_eq!(build_answer(&req, &draft).err().as_deref(), Some("Pick exactly 0 or 1 card"));
+        draft.toggle_card(&req, 2);
+        draft.toggle_card(&req, 3);
+        assert!(build_answer(&req, &draft).is_ok());
+    }
+
+    #[test]
+    fn right_click_discards_everything_but_that_card() {
+        // Explore: seven drawn cards, keep one.
+        let req = request(ChoiceKind::Discard, vec![10, 11, 12, 13, 14, 15, 16], vec![], [6, 0, 0]);
+        let mut draft = Draft::default();
+        draft.toggle_card(&req, 13);
+
+        draft.select_others(&req, 13);
+        let mut picked = draft.cards.clone();
+        picked.sort_unstable();
+        assert_eq!(picked, vec![10, 11, 12, 14, 15, 16]);
+        assert_eq!(build_answer(&req, &draft).unwrap().list.len(), 6);
+
+        // On another card: that one becomes the card kept instead.
+        draft.select_others(&req, 11);
+        let mut picked = draft.cards.clone();
+        picked.sort_unstable();
+        assert_eq!(picked, vec![10, 12, 13, 14, 15, 16]);
+
+        // Again on the same card: everything else was already picked, so it
+        // all comes off.
+        draft.select_others(&req, 11);
+        assert!(draft.cards.is_empty());
+
+        // Too many picked is refused with a clear message, not a panic.
+        let req = request(ChoiceKind::Discard, vec![10, 11, 12, 13], vec![], [1, 0, 0]);
+        let mut draft = Draft::default();
+        draft.select_others(&req, 10);
+        assert_eq!(draft.cards.len(), 3);
+        assert_eq!(build_answer(&req, &draft).unwrap_err(), "Discard only 1; 2 too many picked");
+
+        // Payment keeps hand cards and tableau powers apart.
+        let req = request(ChoiceKind::Payment, vec![1, 2, 3], vec![40, 41], [9, 0, 0]);
+        let mut draft = Draft::default();
+        draft.toggle_card(&req, 40);
+        draft.select_others(&req, 2);
+        let mut picked = draft.cards.clone();
+        picked.sort_unstable();
+        assert_eq!(picked, vec![1, 3, 40]);
+
+        // Single-pick decisions treat it as an ordinary click.
+        let req = request(ChoiceKind::Place, vec![1, 2, 3], vec![], [2, -1, 0]);
+        let mut draft = Draft::default();
+        draft.select_others(&req, 2);
+        assert_eq!(draft.cards, vec![2]);
+
+        // Cards that are not on offer are ignored.
+        draft.select_others(&req, 99);
+        assert_eq!(draft.cards, vec![2]);
     }
 }
